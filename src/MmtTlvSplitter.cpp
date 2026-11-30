@@ -3,6 +3,7 @@
 #include "Guids.h"
 #include "stream.h"     // MmtTlv::Common::ReadStream
 #include "TtmlModel.h"
+#include "MmtsEditParser.h"
 #include "ttml/drcs.h"
 // The version this build comes from. The Visual Studio project writes the
 // header before building (tools/generate-version-header.ps1), the way
@@ -308,55 +309,6 @@ static long long ParseInt64Value(const std::string& value, long long fallback = 
     char* end = nullptr;
     long long parsed = std::strtoll(value.c_str(), &end, 0);
     return end && *end == '\0' ? parsed : fallback;
-}
-
-static bool ExtractJsonInt64Value(const std::string& text, const char* key, long long& value)
-{
-    const std::string quotedKey = std::string("\"") + key + "\"";
-    size_t pos = text.find(quotedKey);
-    if (pos == std::string::npos)
-        return false;
-    pos = text.find(':', pos + quotedKey.size());
-    if (pos == std::string::npos)
-        return false;
-    ++pos;
-    while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\r' || text[pos] == '\n'))
-        ++pos;
-    if (text.compare(pos, 4, "null") == 0)
-        return false;
-
-    char* end = nullptr;
-    const long long parsed = std::strtoll(text.c_str() + pos, &end, 10);
-    if (!end || end == text.c_str() + pos)
-        return false;
-    value = parsed;
-    return true;
-}
-
-// Like ExtractJsonInt64Value but starts scanning at `from` and reports the
-// position just past the parsed number, so callers can iterate a JSON array.
-// Returns std::string::npos when the key is not found at/after `from`.
-static size_t ExtractJsonInt64ValueAt(const std::string& text, const char* key,
-                                      size_t from, long long& value)
-{
-    const std::string quotedKey = std::string("\"") + key + "\"";
-    size_t pos = text.find(quotedKey, from);
-    if (pos == std::string::npos)
-        return std::string::npos;
-    pos = text.find(':', pos + quotedKey.size());
-    if (pos == std::string::npos)
-        return std::string::npos;
-    ++pos;
-    while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\r' || text[pos] == '\n'))
-        ++pos;
-    if (text.compare(pos, 4, "null") == 0)
-        return std::string::npos;
-    char* end = nullptr;
-    const long long parsed = std::strtoll(text.c_str() + pos, &end, 10);
-    if (!end || end == text.c_str() + pos)
-        return std::string::npos;
-    value = parsed;
-    return static_cast<size_t>(end - text.c_str());
 }
 
 template <typename T>
@@ -1978,6 +1930,10 @@ STDMETHODIMP CMmtTlvSplitter::Load(LPCOLESTR pszFileName, const AM_MEDIA_TYPE*)
     m_sourceDuration = 0;
     m_virtualStart = 0;
     m_virtualEnd = 0;
+    m_editSegments.clear();
+    m_curSegment = 0;
+    m_curSegmentBase = 0;
+    m_pendingSegmentJump = -1;
     m_hasSidecarIndex = false;
     m_seekTarget = 0;
     m_stopPos = _I64_MAX;
@@ -2037,16 +1993,19 @@ void CMmtTlvSplitter::LoadSidecarEdit(const std::wstring& editPath)
         return;
     }
 
-    long long version = 0;
-    long long sourceSize = -1;
-    ExtractJsonInt64Value(text, "version", version);
-    const bool hasSourceSize = ExtractJsonInt64Value(text, "sourceSize", sourceSize);
+    MmtsEdit::Document edit;
+    if (!MmtsEdit::Parse(text, edit)) {
+        LogMsg(L"MMT/TLV Splitter: mmtsedit ignored, invalid JSON/schema: %s\n", editPath.c_str());
+        return;
+    }
+    const long long version = edit.version;
+    const long long sourceSize = edit.sourceSize;
 
     if (version != 1) {
         LogMsg(L"MMT/TLV Splitter: mmtsedit ignored, version=%I64d\n", version);
         return;
     }
-    if (!hasSourceSize || sourceSize < 0 || sourceSize != static_cast<long long>(m_fileSize)) {
+    if (sourceSize < 0 || sourceSize != static_cast<long long>(m_fileSize)) {
         LogMsg(L"MMT/TLV Splitter: mmtsedit ignored, size mismatch: edit=%I64d file=%I64d\n",
                sourceSize, static_cast<long long>(m_fileSize));
         return;
@@ -2055,19 +2014,9 @@ void CMmtTlvSplitter::LoadSidecarEdit(const std::wstring& editPath)
     // Parse every timeline segment (the EDL). The edited program is their
     // concatenation in order. A single segment keeps the original trim path.
     std::vector<EditSeg> segs;
-    size_t scan = 0;
-    for (;;) {
-        long long startMs = 0;
-        const size_t afterStart = ExtractJsonInt64ValueAt(text, "sourceStartMs", scan, startMs);
-        if (afterStart == std::string::npos)
-            break;
-        long long endMs = 0;
-        // An end belonging to a later object must not complete this segment.
-        const size_t objectEnd = text.find('}', afterStart);
-        const size_t afterEnd = ExtractJsonInt64ValueAt(text, "sourceEndMs", afterStart, endMs);
-        scan = (objectEnd != std::string::npos) ? objectEnd + 1 : text.size();
-        if (objectEnd == std::string::npos || afterEnd == std::string::npos || afterEnd > objectEnd)
-            continue; // a start without an end is not a usable cut
+    for (const auto& entry : edit.timeline) {
+        const long long startMs = entry.startMs;
+        const long long endMs = entry.endMs;
         if (startMs < 0 || startMs > kMaxMmtsMapTimeMs || endMs <= startMs || endMs > kMaxMmtsMapTimeMs) {
             LogMsg(L"MMT/TLV Splitter: mmtsedit skipping invalid segment start=%I64d end=%I64d\n", startMs, endMs);
             continue;
@@ -2875,6 +2824,15 @@ bool CMmtTlvSplitter::EditMapPts(REFERENCE_TIME absPts, REFERENCE_TIME& programO
     // decoder, but must not be presented or advance the playback position.
     if (preroll) *preroll = video && (srcRel < seg.start || srcRel >= seg.end || programOut < m_segmentStart);
     return true;
+}
+
+REFERENCE_TIME CMmtTlvSplitter::PlaybackStopPosition() const
+{
+    const REFERENCE_TIME requested = m_stopPos.load(std::memory_order_acquire);
+    // An edit is a hard content boundary even when the player never calls
+    // SetPositions with a stop time, or later requests a longer interval.
+    return m_hasSidecarIndex && m_duration > 0
+        ? (std::min)(requested, m_duration) : requested;
 }
 
 void CMmtTlvSplitter::ApplySidecarIndex()
@@ -4056,13 +4014,16 @@ void CMmtTlvSplitter::CreatePins()
             // Stop in decode order: a reference frame shown after the stop can
             // still precede B-frames shown before it, so it has to be delivered
             // (as preroll, decoded but not shown) for those to decode.
-            const REFERENCE_TIME stopPos = m_stopPos.load(std::memory_order_acquire);
-            const REFERENCE_TIME decodeTime = (normDts >= 0) ? normDts : normPts;
-            if (decodeTime > stopPos) {
+            const REFERENCE_TIME stopPos = PlaybackStopPosition();
+            // A known DTS can be negative after subtracting the trim start;
+            // it is still the decode clock for preroll/reference pictures.
+            const REFERENCE_TIME decodeTime = (dts >= 0) ? normDts : normPts;
+            if (decodeTime >= stopPos) {
                 m_active = false;
                 return;
             }
-            const bool preroll = editPreroll || normPts > stopPos;
+            const bool preroll = editPreroll || normPts >= stopPos ||
+                (pts >= 0 && normPts < m_segmentStart);
             if (!preroll && last && normPts > 0)
                 m_currentPts.store(normPts, std::memory_order_relaxed);
             if (!preroll && last && normDts >= 0)
@@ -4097,7 +4058,7 @@ void CMmtTlvSplitter::CreatePins()
                 normPts = (pts >= 0 && m_firstPts >= 0) ? pts - m_firstPts : pts;
                 normDts = (dts >= 0 && m_firstPts >= 0) ? dts - m_firstPts : dts;
             }
-            if (normPts > m_stopPos.load(std::memory_order_acquire))
+            if ((pts >= 0 && normPts < m_segmentStart) || normPts >= PlaybackStopPosition())
                 return;
             REFERENCE_TIME samplePts = ToSegmentTime(normPts, m_segmentStart);
             REFERENCE_TIME sampleDts = ToSegmentTime(normDts, m_segmentStart);
@@ -4358,7 +4319,7 @@ void CMmtTlvSplitter::DeliverSubtitleCue(int streamIndex, int componentTag,
         stop = (std::max)(start + 1, stop + offset);
     }
     // Cue times are segment-relative; the stop position is program time.
-    const REFERENCE_TIME stopPosition = m_stopPos.load(std::memory_order_acquire);
+    const REFERENCE_TIME stopPosition = PlaybackStopPosition();
     if (stopPosition != _I64_MAX) {
         const REFERENCE_TIME segmentStop = stopPosition - m_segmentStart;
         if (start >= segmentStop)
@@ -4640,7 +4601,7 @@ void CMmtTlvSplitter::DemuxLoop()
     // Sample timestamps are also normalised to 0-based (see CreatePins callbacks),
     // so the segment time and sample times share the same [0, m_duration] range.
     for (auto* pin : m_pins)
-        pin->DeliverNewSegment(seekTarget, m_stopPos.load(std::memory_order_acquire), 1.0);
+        pin->DeliverNewSegment(seekTarget, PlaybackStopPosition(), 1.0);
 
     std::vector<uint8_t> buf;
     buf.reserve(kChunk * 2);
@@ -4843,14 +4804,36 @@ STDMETHODIMP CMmtTlvSplitter::SetPositions(
            m_duration / 10000,
            m_hThread);
 
+    auto addTime = [](REFERENCE_TIME base, REFERENCE_TIME delta) -> REFERENCE_TIME {
+        if (delta > 0 && base > LLONG_MAX - delta) return LLONG_MAX;
+        if (delta < 0 && base < LLONG_MIN - delta) return LLONG_MIN;
+        return base + delta;
+    };
+    const bool changeCurrent = pCurrent &&
+        (dwCurrentFlags & AM_SEEKING_PositioningBitsMask) != AM_SEEKING_NoPositioning;
+    REFERENCE_TIME pos = curBefore;
+    if (changeCurrent) {
+        pos = *pCurrent;
+        switch (dwCurrentFlags & AM_SEEKING_PositioningBitsMask) {
+        case AM_SEEKING_RelativePositioning:
+        case AM_SEEKING_IncrementalPositioning:
+            pos = addTime(curBefore, *pCurrent);
+            break;
+        default:
+            break;
+        }
+        if (pos < 0) pos = 0;
+        if (m_duration > 0 && pos > m_duration) pos = m_duration;
+    }
+
     if (pStop && (dwStopFlags & AM_SEEKING_PositioningBitsMask) != AM_SEEKING_NoPositioning) {
         REFERENCE_TIME s = *pStop;
         switch (dwStopFlags & AM_SEEKING_PositioningBitsMask) {
         case AM_SEEKING_RelativePositioning:
-            s = ((m_stopPos == _I64_MAX) ? curBefore : m_stopPos) + *pStop;
+            s = addTime((m_stopPos == _I64_MAX) ? m_duration : m_stopPos.load(), *pStop);
             break;
         case AM_SEEKING_IncrementalPositioning:
-            s = curBefore + *pStop;
+            s = addTime(pos, *pStop);
             break;
         default:
             break;
@@ -4861,19 +4844,7 @@ STDMETHODIMP CMmtTlvSplitter::SetPositions(
         *pStop = (m_stopPos == _I64_MAX) ? m_duration : m_stopPos;
     }
 
-    if (pCurrent && (dwCurrentFlags & AM_SEEKING_PositioningBitsMask) != AM_SEEKING_NoPositioning) {
-        REFERENCE_TIME pos = *pCurrent;
-        switch (dwCurrentFlags & AM_SEEKING_PositioningBitsMask) {
-        case AM_SEEKING_RelativePositioning:
-        case AM_SEEKING_IncrementalPositioning:
-            pos = curBefore + *pCurrent;
-            break;
-        default:
-            break;
-        }
-        if (pos < 0) pos = 0;
-        if (m_duration > 0 && pos > m_duration) pos = m_duration;
-
+    if (changeCurrent) {
         LogMsg(L"MMT/TLV Splitter: SetPositions resolved current=%I64d ms\n", pos / 10000);
         const bool sameSeekTarget = llabs(pos - m_seekTarget) < 10000;
         const bool alreadyReportedAtTarget = llabs(pos - curBefore) < 10000;

@@ -296,12 +296,174 @@ static void testSuperimposeRouting() {
     require(!SubtitleCueMatchesPin(-1, 5, -1, 6, false),
             "the index fallback still distinguishes streams");
 }
+// Minimal MPT plus four timestamped HEVC AUD/IDR pairs (1000..1030s).
+// These are transport fixtures, not a decodable video recording.
+static void writePacket(std::ofstream& file, uint16_t id, uint32_t seq, bool signaling, const std::vector<uint8_t>& payload) {
+    MmtTlv::Common::WriteStream body; body.putBe16U(0); body.put8U(0x61);
+    body.put8U(0); body.put8U(signaling ? 2 : 0); body.putBe16U(id); body.putBe32U(0); body.putBe32U(seq); body.write(payload);
+    MmtTlv::Common::WriteStream tlv; tlv.put8U(0x7f); tlv.put8U(3); tlv.putBe16U(static_cast<uint16_t>(body.getData().size())); tlv.write(body.getData());
+    const auto& data=tlv.getData(); file.write(reinterpret_cast<const char*>(data.data()),data.size());
+}
+static void makeVideoFile(const std::wstring& path) {
+    using MmtTlv::Common::WriteStream;
+    std::ofstream file(path,std::ios::binary);
+    WriteStream desc;
+    desc.putBe16U(0x8011); desc.put8U(2); desc.putBe16U(0);
+    desc.putBe16U(1); desc.put8U(12); desc.putBe32U(1); desc.putBe64U((2208988800ULL+1000) << 32);
+    desc.putBe16U(0x8026); desc.put8U(1+4+2+8+8); desc.put8U(0xFB); desc.putBe32U(1000); desc.putBe16U(10000);
+    desc.putBe32U(1); desc.put8U(0); desc.putBe16U(0); desc.put8U(4); for(int i=0;i<4;++i)desc.putBe16U(0);
+    WriteStream table;
+    table.put8U(0x20); table.put8U(0); table.putBe16U(static_cast<uint16_t>(7+17+desc.getData().size()));
+    table.put8U(0); table.put8U(2); table.putBe16U(1); table.putBe16U(0); table.put8U(1);
+    table.put8U(0); table.putBe32U(0); table.put8U(0); table.putBe32U(0x68657631);
+    table.put8U(0); table.put8U(1); table.put8U(0); table.putBe16U(0x100);
+    table.putBe16U(static_cast<uint16_t>(desc.getData().size())); table.write(desc.getData());
+    WriteStream signaling; signaling.put8U(0); signaling.put8U(0);
+    signaling.putBe16U(0); signaling.put8U(0); signaling.putBe32U(static_cast<uint32_t>(1+table.getData().size()));
+    signaling.put8U(0); signaling.write(table.getData()); writePacket(file,0,1,true,signaling.getData());
+    uint32_t seq=0;
+    for(int i=0;i<4;++i) for(uint8_t header : {uint8_t{0x46},uint8_t{0x26}}) {
+        WriteStream raw; raw.putBe32U(3); raw.write({header,1,0x80});
+        WriteStream mpu; mpu.putBe16U(static_cast<uint16_t>(6+14+raw.getData().size())); mpu.put8U(0x28);
+        mpu.put8U(0); mpu.putBe32U(1); mpu.putBe32U(0); mpu.putBe32U(i+1); mpu.putBe32U(0);
+        mpu.put8U(0); mpu.put8U(0); mpu.write(raw.getData()); writePacket(file,0x100,++seq,false,mpu.getData());
+    }
+}
+static void feedAudio(Fixture& fixture, double pts) {
+    // Production locks the pin-routing indices after prescan. The synthetic
+    // stream has its default index, so retain the fixture's known audio index.
+    fixture.filter->m_handler.setAudioStreamListLocked(true);
+    MmtTlv::MmtStream stream(0x101); MmtTlv::MfuData mfu{};
+    mfu.pts = mfu.dts = static_cast<uint64_t>(pts * 90000);
+    mfu.isFirstFragment = mfu.isLastFragment = true;
+    mfu.data = {0x56,0xE0,12,0x40,0,0x11,0x90,0,8,0,0x20,0,0,0,0};
+    fixture.filter->m_handler.onAudioData(stream, mfu);
+}
+static void testEditAndSeek(const std::wstring& directory) {
+    constexpr REFERENCE_TIME sec=10000000;
+    {
+        MmtsEdit::Document parsed;
+        require(MmtsEdit::Parse(R"({"timeline":[{"sourceEndMs":20000,"sourceStartMs":10000}],"sourceSize":123,"version":1})", parsed) &&
+            parsed.timeline.size()==1 && parsed.timeline[0].startMs==10000 && parsed.timeline[0].endMs==20000,
+            "edit JSON accepts reordered root and segment keys");
+        require(MmtsEdit::Parse("\xef\xbb\xbf{\"version\":1,\"sourceSize\":123,\"timeline\":[]}", parsed),
+                "UTF-8 BOM remains accepted");
+        require(MmtsEdit::Parse(R"({"version":1,"sourceSize":123,"metadata":{"sourceStartMs":999,"nested":[null,true,false,-1.2e+3,"}\\\""]},"timeline":[{"sourceEndMs":20,"source\u0053tartMs":10}]})", parsed) &&
+            parsed.timeline.size()==1 && parsed.timeline[0].startMs==10,
+            "JSON structure and escaped ASCII keys are respected");
+        for (const char* invalid : {
+            R"({"version":1,"sourceSize":123,"timeline":[{"sourceStartMs":1,"sourceEndMs":2},]})",
+            R"({"version":1,"sourceSize":123,"timeline":[{"sourceStartMs":1.5,"sourceEndMs":2}]})",
+            R"({"version":1,"sourceSize":123,"timeline":[{"sourceStartMs":1,"sourceStartMs":2,"sourceEndMs":3}]})",
+            R"({"version":1,"sourceSize":9223372036854775808,"timeline":[]})",
+            R"({"version":1,"sourceSize":123,"timeline":[]}) trailing",
+            R"({"version":1,"sourceSize":123,"timeline":[{"sourceStartMs":1})",
+            R"({"version":1,"sourceSize":123,"timeline":[{"sourceStartMs":1},{"sourceStartMs":2,"sourceEndMs":3}]})",
+            R"({"version":1,"sourceSize":123,"timeline":[{}]})"})
+            require(!MmtsEdit::Parse(invalid, parsed), "malformed or ambiguous edit JSON is rejected");
+        std::string deep=R"({"version":1,"sourceSize":123,"timeline":[],"extra":)";
+        deep+=std::string(40,'[')+"0"+std::string(40,']')+"}";
+        require(!MmtsEdit::Parse(deep, parsed), "JSON nesting is bounded");
+    }
+    const std::wstring media=directory+L"\\edit_fixture.mmts", edit=directory+L"\\edit_fixture.mmtsedit";
+    makeVideoFile(media);
+    std::ifstream input(media,std::ios::binary|std::ios::ate); const auto size=input.tellg(); input.close();
+    {
+        std::ofstream out(edit);
+        out << "{\"version\":1,\"sourceSize\":" << size << ",\"timeline\":[{\"sourceStartMs\":0,\"sourceEndMs\":10000},{\"sourceStartMs\":20000,\"sourceEndMs\":30000}]}";
+    }
+    {
+        HRESULT hr=S_OK; CMmtTlvSplitter filter(nullptr,&hr);
+        require(filter.Load(edit.c_str(),nullptr)==S_OK && filter.m_duration==20*sec && filter.m_editSegments.size()==2,
+                "public Load applies multi-cut JSON to generated transport");
+        require(filter.Load(media.c_str(),nullptr)==S_OK && filter.m_duration==30*sec && filter.m_editSegments.empty() && !filter.m_hasSidecarIndex,
+                "reopening original transport clears previous edit and restores full duration");
+    }
+    {
+        std::ofstream out(edit);
+        out << "{\"timeline\":[{\"sourceEndMs\":20000,\"sourceStartMs\":10000}],\"version\":1,\"sourceSize\":" << size << "}";
+    }
+    {
+        HRESULT hr=S_OK; CMmtTlvSplitter filter(nullptr,&hr);
+        require(filter.Load(edit.c_str(),nullptr)==S_OK && filter.m_duration==10*sec && filter.m_hasSidecarIndex,
+                "public Load preserves an edit with reversed JSON key order");
+        require(filter.PlaybackStopPosition()==10*sec && filter.m_stopPos==_I64_MAX,
+                "single trim supplies an intrinsic stop without player SetPositions");
+        filter.m_stopPos=5*sec; require(filter.PlaybackStopPosition()==5*sec,"earlier player stop remains effective");
+        filter.m_stopPos=50*sec; require(filter.PlaybackStopPosition()==10*sec,"later player stop cannot extend an edit");
+    }
+    {
+        Fixture f; auto& filter=*f.filter;
+        filter.m_firstPts=1000*sec; filter.m_duration=90*sec;
+        filter.m_editSegments={{10*sec,20*sec}}; filter.m_virtualStart=10*sec; filter.m_virtualEnd=20*sec; filter.m_hasSidecarIndex=true;
+        filter.ApplySidecarIndex(); filter.m_active=true;
+        f.feed(1009,1009,true); f.feed(1010,1010,false);
+        f.feed(1020.1,1019.9,false); f.feed(1019.98,1019.98,false);
+        f.feed(1020.2,1020,false); f.count(4);
+        const auto data=f.sink->pin->snapshot();
+        require(data[0].preroll && !data[1].preroll && data[1].pts==0,
+                "single trim decodes pre-cut video without displaying it");
+        require(data[2].preroll && !data[3].preroll && data[3].pts<10*sec && !filter.m_active,
+                "single trim keeps reference/B-picture decode order and stops at exclusive end");
+        feedAudio(f,1019); feedAudio(f,1020); feedAudio(f,1021);
+        require(waitFor([&]{return f.audioSink->pin->snapshot().size()==1;}),"audio outside single-trim end is dropped");
+        filter.m_hasSidecarIndex=false;
+        require(filter.PlaybackStopPosition()==_I64_MAX,"unedited playback retains physical EOF behavior");
+    }
+    {
+        Fixture f; auto& filter=*f.filter;
+        filter.m_firstPts=1000*sec; filter.m_duration=90*sec;
+        filter.m_editSegments={{10*sec,101*sec/10}};
+        filter.m_virtualStart=10*sec; filter.m_virtualEnd=101*sec/10; filter.m_hasSidecarIndex=true;
+        filter.ApplySidecarIndex(); filter.m_active=true;
+        f.feed(1010.2,1009.95,true); f.feed(1010.05,1010,false);
+        f.feed(1010.3,1010.1,false); f.count(2);
+        const auto data=f.sink->pin->snapshot();
+        require(data[0].preroll && !data[1].preroll && !filter.m_active,
+                "short trim uses known negative normalized DTS for reference pictures");
+    }
+    {
+        Fixture f; auto& filter=*f.filter;
+        filter.m_firstPts=1000*sec; filter.m_segmentStart=30*sec;
+        filter.m_seekTarget=filter.m_currentPts=30*sec;
+        filter.m_waitingForVideoRap=true; f.video->SetWaitForVideoRap(true);
+        f.feed(1029,1029,true); f.count(1);
+        require(f.sink->pin->snapshot()[0].preroll && filter.m_currentPts==30*sec,
+                "pre-target RAP is preroll and cannot rewind reported seek position");
+        feedAudio(f,1029.5); feedAudio(f,1030);
+        require(waitFor([&]{return f.audioSink->pin->snapshot().size()==1;}),"pre-target audio is dropped");
+        require(f.audioSink->pin->snapshot()[0].pts==0,"first in-range audio starts at segment zero");
+        f.feed(1029.5,1029.5,false); f.feed(1030,1030,false); f.count(3);
+        const auto data=f.sink->pin->snapshot();
+        require(data[1].preroll && !data[2].preroll && data[2].pts==0 && filter.m_currentPts==30*sec,
+                "ordinary seek presents only frames at or after the requested time");
+    }
+    {
+        HRESULT hr=S_OK; CMmtTlvSplitter filter(nullptr,&hr);
+        filter.m_duration=100*sec; filter.m_currentPts=10*sec;
+        LONGLONG stop=-5*sec;
+        require(filter.SetPositions(nullptr,AM_SEEKING_NoPositioning,&stop,AM_SEEKING_RelativePositioning)==S_OK && stop==95*sec,
+                "relative stop uses reported duration when no explicit stop exists");
+        stop=-5*sec; filter.SetPositions(nullptr,AM_SEEKING_NoPositioning,&stop,AM_SEEKING_RelativePositioning);
+        require(stop==90*sec,"relative stop uses previous explicit stop");
+        LONGLONG start=20*sec; stop=5*sec;
+        filter.SetPositions(&start,AM_SEEKING_AbsolutePositioning,&stop,AM_SEEKING_IncrementalPositioning);
+        require(start==20*sec && stop==25*sec,"incremental stop uses simultaneously supplied absolute start");
+        start=10*sec; stop=5*sec;
+        filter.SetPositions(&start,AM_SEEKING_RelativePositioning,&stop,AM_SEEKING_IncrementalPositioning);
+        require(start==30*sec && stop==35*sec,"incremental stop follows a relative start");
+        start=LLONG_MAX; stop=5*sec;
+        filter.SetPositions(&start,AM_SEEKING_RelativePositioning,&stop,AM_SEEKING_IncrementalPositioning);
+        require(start==100*sec && stop==100*sec,"overflow and duration clamping precede incremental stop calculation");
+    }
+}
 int wmain(int argc, wchar_t** argv) {
     if (argc != 2) { std::cerr << "Pass the fixture output directory\n"; return 2; }
     const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     try {
         require(SUCCEEDED(com), "COM startup");
         testPlaybackLifecycle(argv[1]);
+        testEditAndSeek(argv[1]);
         constexpr REFERENCE_TIME sec = 10000000;
         {
             // A 4:3/50fps service must carry its attributes through connection
