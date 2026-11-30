@@ -357,7 +357,9 @@ static void testEditAndSeek(const std::wstring& directory) {
             R"({"version":1,"sourceSize":123,"timeline":[{"sourceStartMs":1,"sourceStartMs":2,"sourceEndMs":3}]})",
             R"({"version":1,"sourceSize":9223372036854775808,"timeline":[]})",
             R"({"version":1,"sourceSize":123,"timeline":[]}) trailing",
-            R"({"version":1,"sourceSize":123,"timeline":[{"sourceStartMs":1})"})
+            R"({"version":1,"sourceSize":123,"timeline":[{"sourceStartMs":1})",
+            R"({"version":1,"sourceSize":123,"timeline":[{"sourceStartMs":1},{"sourceStartMs":2,"sourceEndMs":3}]})",
+            R"({"version":1,"sourceSize":123,"timeline":[{}]})"})
             require(!MmtsEdit::Parse(invalid, parsed), "malformed or ambiguous edit JSON is rejected");
         std::string deep=R"({"version":1,"sourceSize":123,"timeline":[],"extra":)";
         deep+=std::string(40,'[')+"0"+std::string(40,']')+"}";

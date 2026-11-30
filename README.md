@@ -217,7 +217,9 @@ segment behaves as a simple in/out trim; multiple segments are concatenated,
 with the demuxer jumping across the cut gaps (each segment starts at the nearest
 RAP). Create and edit these files with the `mmts-edit-gui` tool.
 
-Edit object keys may appear in any order. The filter enforces the edited end
+Edit object keys may appear in any order, but a timeline entry missing either
+bound makes the whole file invalid: dropping it would play a different edit
+than the file names. The filter enforces the edited end
 even when the player does not supply a stop position. Frames before a cut or
 seek target are decoded as preroll; earlier audio is not played. Reopening the
 original `.mmts` on the same stopped, disconnected filter clears the edit.

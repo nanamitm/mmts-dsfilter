@@ -139,6 +139,10 @@ inline bool Parse(std::string_view text, Document& output) {
                 if (field == "sourceEndMs") { if (end) return false; end = true; return reader.Integer(segment.endMs); }
                 return reader.Skip();
             })) return false;
+            // An entry that exists but does not describe a cut would silently
+            // play a different edit than the one the file names. Reject the
+            // document instead, the way any other schema violation is.
+            if (!start || !end) return false;
             parsed.timeline.push_back(segment);
             return true;
         });
