@@ -185,6 +185,9 @@ v143 toolset and object files.
 Playback tests also cover rejected reloads while active or connected, rate
 rejection, queued recovery after temporary downstream rejection, EOS recovery,
 and terminal video errors delivered through the real graph event sink.
+They also exercise single-cut end bounds, seek preroll and audio gating,
+relative/incremental stop positions, JSON key ordering, and reopening original
+media after an edit using generated MMT/TLV files.
 
 ## Non-destructive edits (`.mmtsedit`)
 
@@ -213,6 +216,11 @@ a virtual timeline whose duration is the sum of the segment durations. A single
 segment behaves as a simple in/out trim; multiple segments are concatenated,
 with the demuxer jumping across the cut gaps (each segment starts at the nearest
 RAP). Create and edit these files with the `mmts-edit-gui` tool.
+
+Edit object keys may appear in any order. The filter enforces the edited end
+even when the player does not supply a stop position. Frames before a cut or
+seek target are decoded as preroll; earlier audio is not played. Reopening the
+original `.mmts` on the same stopped, disconnected filter clears the edit.
 
 > The earlier start-only `.mmtsidx` format has been removed; use `.mmtsedit`
 > (a single segment is equivalent to the old start offset plus an end).

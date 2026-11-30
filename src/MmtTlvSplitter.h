@@ -81,6 +81,7 @@ private:
     void LoadSidecarEdit(const std::wstring& editPath);
     void LoadSidecarMap();
     void ApplySidecarIndex();
+    REFERENCE_TIME PlaybackStopPosition() const;
     void ApplySidecarMap();
     void ApplySidecarMapTracks(REFERENCE_TIME sourceTarget);
     bool FindSidecarMapSeekOffset(REFERENCE_TIME sourceTarget, long long& byteOffset) const;
