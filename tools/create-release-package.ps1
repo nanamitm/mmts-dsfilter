@@ -6,6 +6,12 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $packageName = "mmts-dsfilter-$Version-x64"
+# Older Asio submodule revisions keep the distribution under asio/; newer
+# revisions moved those same files to the repository root.
+$asioRoot = Join-Path $DanttoRoot 'thirdparty\asio'
+if (-not (Test-Path -LiteralPath (Join-Path $asioRoot 'COPYING'))) {
+    $asioRoot = Join-Path $asioRoot 'asio'
+}
 $files = [ordered]@{
     'mmts-dsfilter.ax' = Join-Path $repo 'msvc\x64\Release\mmts-dsfilter.ax'
     'mmts-dsfilter.ini' = Join-Path $repo 'settings\mmts-dsfilter.ini'
@@ -16,8 +22,8 @@ $files = [ordered]@{
     'LICENSE.txt' = Join-Path $repo 'LICENSE'
     'BaseClasses-LICENSE.txt' = Join-Path $repo 'baseclasses\LICENSE'
     'dantto4k-LICENSE.txt' = Join-Path $DanttoRoot 'LICENSE'
-    'Asio-COPYING.txt' = Join-Path $DanttoRoot 'thirdparty\asio\COPYING'
-    'Asio-LICENSE.txt' = Join-Path $DanttoRoot 'thirdparty\asio\LICENSE_1_0.txt'
+    'Asio-COPYING.txt' = Join-Path $asioRoot 'COPYING'
+    'Asio-LICENSE.txt' = Join-Path $asioRoot 'LICENSE_1_0.txt'
     'FFmpeg-NOTICE.txt' = Join-Path $repo 'thirdparty\ffmpeg\NOTICE.txt'
     'FFmpeg-LICENSE.txt' = Join-Path $repo 'thirdparty\ffmpeg\COPYING.LGPLv2.1'
 }
