@@ -1,0 +1,25 @@
+Runtime requirements (x64 release)
+
+Use a 64-bit DirectShow player on Windows. Before registering the filter,
+install the latest Microsoft Visual C++ v14 Redistributable (x64):
+https://aka.ms/vc14/vc_redist.x64.exe
+
+Official downloads and supported Windows versions:
+https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist
+
+The runtime must be at least as recent as the MSVC tools used to build this
+release. Installing an x86 runtime alone does not satisfy the x64 filter.
+The release imports MSVCP140.dll, VCRUNTIME140.dll and VCRUNTIME140_1.dll.
+FFmpeg is linked statically; no separate FFmpeg DLLs are required.
+
+Extract the whole ZIP into a permanent folder. Right-click the install or
+uninstall script and choose "Run as administrator". The scripts use the
+64-bit regsvr32 even when launched from a 32-bit process. They do not copy
+the filter elsewhere. Keep the .ax and .ini in that folder after registering.
+
+If registration fails, the script prints regsvr32's exit code and a command
+to retry without /s for the Windows error message. Check the x64 runtime,
+administrator privileges, and that the .ax is present and accessible.
+To remove the files, unregister successfully first and close players using
+the filter. Debug builds also need the development/debug runtime and are
+not intended for distribution to machines without Visual Studio.

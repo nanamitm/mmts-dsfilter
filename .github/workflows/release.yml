@@ -37,6 +37,10 @@ jobs:
           ref: v20261031
           path: dantto4k
 
+      - name: Checkout Asio license at the pinned submodule revision
+        shell: pwsh
+        run: git -C dantto4k submodule update --init --depth 1 thirdparty/asio
+
       - name: Build Release
         shell: pwsh
         working-directory: mmts-dsfilter
@@ -49,9 +53,11 @@ jobs:
         working-directory: mmts-dsfilter
         run: |
           $ErrorActionPreference = 'Stop'
+          ./tools/test-build-toolchain.ps1
+          ./tools/test-registration-scripts.ps1
           & .\tools\run_subtitle_state_test.cmd
           if ($LASTEXITCODE -ne 0) { throw "subtitle_state_test failed with exit code $LASTEXITCODE" }
-          foreach ($test in 'subtitle_file_index_test', 'subtitle_render_test', 'playback_state_test', 'transport_state_test') {
+          foreach ($test in 'subtitle_file_index_test', 'subtitle_render_test', 'playback_state_test', 'transport_state_test', 'registration_test') {
             ./tools/run_subtitle_file_index_test.ps1 -Test $test
           }
 
@@ -82,28 +88,9 @@ jobs:
 
           $shortSha = ($env:GITHUB_SHA).Substring(0, 7)
           $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "snapshot-$shortSha" }
-          $packageName = "mmts-dsfilter-$version-x64"
-          $packageRoot = Join-Path $PWD "artifacts\$packageName"
-          New-Item -ItemType Directory -Force -Path $packageRoot | Out-Null
-
-          Copy-Item -LiteralPath "msvc\x64\Release\mmts-dsfilter.ax" -Destination $packageRoot
-
-          # FFmpeg is linked into the .ax statically; ship its LGPL notice.
-          Copy-Item -LiteralPath "thirdparty\ffmpeg\NOTICE.txt" -Destination (Join-Path $packageRoot "FFmpeg-NOTICE.txt")
-          Copy-Item -LiteralPath "thirdparty\ffmpeg\COPYING.LGPLv2.1" -Destination (Join-Path $packageRoot "FFmpeg-LICENSE.txt")
-          Copy-Item -LiteralPath "scripts\Install_mmts-dsfilter_64.cmd" -Destination $packageRoot
-          Copy-Item -LiteralPath "scripts\Uninstall_mmts-dsfilter_64.cmd" -Destination $packageRoot
-          Copy-Item -LiteralPath "settings\mmts-dsfilter.ini" -Destination $packageRoot
-          Copy-Item -LiteralPath "README.md" -Destination $packageRoot
-
-          $zipPath = Join-Path $PWD "artifacts\$packageName.zip"
-          if (Test-Path -LiteralPath $zipPath) {
-            Remove-Item -LiteralPath $zipPath
-          }
-          Compress-Archive -Path (Join-Path $packageRoot '*') -DestinationPath $zipPath
-
-          "PACKAGE_NAME=$packageName" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "PACKAGE_ZIP=mmts-dsfilter/artifacts/$packageName.zip" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $package = ./tools/create-release-package.ps1 -Version $version
+          "PACKAGE_NAME=$($package.Name)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "PACKAGE_ZIP=mmts-dsfilter/artifacts/$($package.Name).zip" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7

@@ -1,17 +1,15 @@
-param([ValidateSet('subtitle_file_index_test', 'subtitle_render_test', 'playback_state_test', 'transport_state_test')][string]$Test = 'subtitle_file_index_test')
+param([ValidateSet('subtitle_file_index_test', 'subtitle_render_test', 'playback_state_test', 'transport_state_test', 'registration_test')][string]$Test = 'subtitle_file_index_test')
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-$vs = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -property installationPath
-$vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
-$toolset = Get-ChildItem (Join-Path $vs 'VC\Tools\MSVC') -Directory |
-    Where-Object { [version]$_.Name -lt [version]'14.50' } |
-    Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
-if (-not $toolset) { throw 'Install the v143 toolset used by the Release build' }
-$toolsetVersion = $toolset.Name
+. (Join-Path $PSScriptRoot 'find-msvc.ps1')
+$toolchain = Find-MsvcToolchain
+$vcvars = $toolchain.VcVars
+$toolsetVersion = $toolchain.Version
 [xml]$project = Get-Content (Join-Path $repo 'msvc\mmts-dsfilter.vcxproj')
 $objDir = Join-Path $repo 'msvc\mmts-dsfilter\x64\Release'
 $objects = @($project.Project.ItemGroup.ClCompile | Where-Object {
+    ($_.Include -and $Test -eq 'registration_test' -and $_.Include -notmatch 'FilterFactory\.cpp$') -or
     ($_.Include -and $Test -in @('subtitle_render_test', 'playback_state_test') -and $_.Include -notmatch 'MmtTlvSplitter\.cpp$') -or
     $_.Include -like '*dantto4k*' -or $_.Include -match '(DsHandler|TtmlAdapter|SubtitleFileIndex|SubtitleDebugLogShim)\.cpp$'
 } | ForEach-Object {

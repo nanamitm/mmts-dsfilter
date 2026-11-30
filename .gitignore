@@ -18,6 +18,7 @@ msvc/x64/
 msvc/mmts-dsfilter/
 tools/obj/
 tools/*.exe
+artifacts/
 
 # Native build artifacts
 *.ax
