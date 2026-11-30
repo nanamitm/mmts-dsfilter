@@ -50,6 +50,7 @@ public:
         const SubtitleStreamInfo&, long long pts, long long dts,
         const uint8_t* data, size_t size)>;
     using SubtitleControlCallback = std::function<void(const std::vector<SubtitleStreamInfo>&)>;
+    using VideoSelectionCallback = std::function<void(const std::optional<VideoStreamInfo>&)>;
 
     using SampleCallback = std::function<void(
         int streamIndex,
@@ -91,6 +92,7 @@ public:
     using NtpCallback = std::function<void(long long ntpRt)>;
 
     void setVideoCallback(SampleCallback cb) { m_videoCallback = std::move(cb); }
+    void setVideoSelectionCallback(VideoSelectionCallback cb) { m_videoSelectionCallback = std::move(cb); }
     void setAudioCallback(SampleCallback cb) { m_audioCallback = std::move(cb); }
     void setSubtitleCallback(SubtitleCallback cb) { m_subtitleCallback = std::move(cb); }
     void setSubtitleDocumentCallback(SubtitleDocumentCallback cb) { m_subtitleDocumentCallback = std::move(cb); }
@@ -182,6 +184,7 @@ private:
     std::optional<std::set<std::vector<uint8_t>>> m_availablePackages;
     std::map<std::vector<uint8_t>, std::set<uint16_t>> m_packagePackets;
     SampleCallback m_videoCallback;
+    VideoSelectionCallback m_videoSelectionCallback;
     SampleCallback m_audioCallback;
     SubtitleCallback m_subtitleCallback;
     SubtitleDocumentCallback m_subtitleDocumentCallback;

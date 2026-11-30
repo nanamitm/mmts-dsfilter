@@ -1930,6 +1930,8 @@ STDMETHODIMP CMmtTlvSplitter::Load(LPCOLESTR pszFileName, const AM_MEDIA_TYPE*)
     m_sourceDuration = 0;
     m_virtualStart = 0;
     m_virtualEnd = 0;
+    m_refreshHevcExtradata = false;
+    m_hevcRefreshAccum.clear();
     m_editSegments.clear();
     m_curSegment = 0;
     m_curSegmentBase = 0;
@@ -3991,6 +3993,24 @@ void CMmtTlvSplitter::CreatePins()
     if (!m_hevcExtradata.empty())
         videoPin->SetHevcExtradata(m_hevcExtradata);
 
+    m_handler.setVideoSelectionCallback([this](const auto& selected) {
+        // MPT/PLT changes run on the producer. Reset only its partial AU and
+        // decoder state: queued samples from the old asset keep their order.
+        m_hevcExtradata.clear();
+        m_refreshHevcExtradata = true;
+        m_hevcRefreshAccum.clear();
+        if (selected && selected->width > 0 && selected->height > 0) {
+            m_videoWidth = selected->width;
+            m_videoHeight = selected->height;
+        }
+        for (auto* pin : m_pins) {
+            if (!pin->IsVideo()) continue;
+            pin->ResetForSeek();
+            pin->SetHevcExtradata({});
+        }
+        // Do not start a seek-time rebase here. The new asset's RAP must retain
+        // its position in the existing segment timeline.
+    });
     m_handler.setVideoCallback(
         [videoPin, this](int, bool key, long long pts, long long dts,
                          bool first, bool last, const uint8_t* d, size_t sz) {
@@ -4037,6 +4057,31 @@ void CMmtTlvSplitter::CreatePins()
                     ToSegmentTime(SubtitleProgramTime(*sample.indexed.stop), m_segmentStart) <= subtitleClock;
             });
             PumpScheduledSubtitleSamples(subtitleClock);
+            // A new asset's parameter sets only arrive in band. Rebuild the
+            // extradata from the first access unit that carries them, or the pin
+            // would announce a config-less type until the file is opened again.
+            // The producer flags keyframes, but a RAP is recognised from the NAL
+            // types, so every complete AU is scanned while this is pending.
+            if (m_refreshHevcExtradata) {
+                constexpr size_t kMaxParamSetScan = 1u << 20;
+                if (first) m_hevcRefreshAccum.clear();
+                if (m_hevcRefreshAccum.size() + sz <= kMaxParamSetScan)
+                    m_hevcRefreshAccum.insert(m_hevcRefreshAccum.end(), d, d + sz);
+                else
+                    m_hevcRefreshAccum.clear(); // too large to be an AU; wait for the next RAP
+                if (last) {
+                    std::vector<uint8_t> extra;
+                    ExtractHevcParamSets(m_hevcRefreshAccum, extra);
+                    m_hevcRefreshAccum.clear();
+                    if (!extra.empty()) {
+                        m_hevcExtradata = extra;
+                        m_refreshHevcExtradata = false;
+                        videoPin->SetHevcExtradata(extra);
+                        LogMsg(L"MMT/TLV Splitter: HEVC extradata rebuilt from in-band parameter sets (%zu bytes)\n",
+                               extra.size());
+                    }
+                }
+            }
             videoPin->DeliverSample(key, samplePts, sampleDts, first, last, d, sz, preroll);
         });
 
@@ -4082,25 +4127,41 @@ void CMmtTlvSplitter::CreatePins()
                             break;
                         }
                     }
+                    if (first) {
+                        if (const auto info = m_handler.getAudioStream(streamIndex)) {
+                            const bool sourceChanged = pin->SetAudioSourcePacket(info->packetId);
+                            if (sourceChanged && decoder) {
+                                for (auto& candidate : m_latmPcmDecoders) {
+                                    if (candidate.get() != decoder) continue;
+                                    // A different service must not inherit the old
+                                    // AAC StreamMuxConfig or resampler history.
+                                    candidate = std::make_unique<LatmPcmDecoder>(streamIndex);
+                                    decoder = candidate.get();
+                                    break;
+                                }
+                            }
+                            if (!decoder && ShouldDecodeLatmToPcm(info->latm, info->channels)) {
+                                m_latmPcmDecoders.push_back(std::make_unique<LatmPcmDecoder>(streamIndex));
+                                decoder = m_latmPcmDecoders.back().get();
+                                pin->ResetForSeek();
+                            }
+                            if (decoder) {
+                                pin->SetPcmAudioInfo(48000, 2, 16);
+                            } else {
+                                pin->SetAudioInfo(static_cast<int>(info->samplingRate), info->channels,
+                                                  16, info->latm, info->extraData);
+                            }
+                        }
+                    }
                     if (decoder) {
                         std::vector<LatmPcmDecoder::PcmFrame> frames;
-                                    if (decoder->Decode(key, samplePts, first, last, d, sz, frames)) {
+                        if (decoder->Decode(key, samplePts, first, last, d, sz, frames)) {
                             for (const auto& frame : frames) {
                                 pin->DeliverSample(true, frame.pts, frame.pts, true, true,
                                                    frame.data.data(), frame.data.size());
                             }
                         }
                     } else {
-                        // The PCM pins above always output 48000/2/16, but a
-                        // pass-through pin announces the asset's own format,
-                        // which a channel boundary can change under it.
-                        if (first) {
-                            if (const auto info = m_handler.getAudioStream(streamIndex)) {
-                                pin->SetAudioInfo(static_cast<int>(info->samplingRate),
-                                                  static_cast<int>(info->channels), 16,
-                                                  info->latm, info->extraData);
-                            }
-                        }
                         pin->DeliverSample(key, samplePts, sampleDts, first, last, d, sz);
                     }
                 }
@@ -4118,14 +4179,15 @@ void CMmtTlvSplitter::CreatePins()
             ProcessSubtitleDocument(info, data, size, InterlockedIncrement(&callbacks));
         });
     m_handler.setSubtitleControlCallback([this](const auto& streams) {
-        // Descriptor changes/removal invalidate waiting glyph documents too.
-        std::erase_if(m_deferredSubtitleSamples, [&](const auto& sample) {
+        auto stale = [&](const auto& sample) {
             const auto current = std::find_if(streams.begin(), streams.end(), [&](const auto& stream) {
                 return stream.packetId == sample.info.packetId;
             });
             return current == streams.end() || current->componentTag != sample.info.componentTag ||
                 !DsSubtitle::SameControl(current->control, sample.info.control);
-        });
+        };
+        std::erase_if(m_deferredSubtitleSamples, stale);
+        std::erase_if(m_scheduledSubtitleSamples, stale);
     });
 
     m_handler.setSubtitleResourceCallback(
@@ -4264,8 +4326,8 @@ bool CMmtTlvSplitter::ProcessSubtitleDocument(
         }
         for (auto& delivery : deliveries) {
             ScheduledSubtitleSample sample;
-            sample.streamIndex = info.streamIndex;
-            sample.componentTag = info.componentTag;
+            sample.info = info;
+            sample.info.control = record.control;
             sample.start = delivery.start;
             sample.stop = delivery.stop;
             sample.assEvents = std::move(delivery.cue.assEvents);
@@ -4287,7 +4349,7 @@ void CMmtTlvSplitter::PumpScheduledSubtitleSamples(REFERENCE_TIME currentTime)
     constexpr REFERENCE_TIME lead = 200 * 10000LL;
     while (end != m_scheduledSubtitleSamples.end() && end->start <= currentTime + lead) {
         if (end->stop > currentTime)
-            DeliverSubtitleCue(end->streamIndex, end->componentTag, (std::max)(end->start, REFERENCE_TIME{0}),
+            DeliverSubtitleCue(end->info.streamIndex, end->info.componentTag, (std::max)(end->start, REFERENCE_TIME{0}),
                                end->stop, end->assEvents, end->assText);
         ++end;
     }

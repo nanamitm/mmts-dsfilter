@@ -153,6 +153,15 @@ simultaneously multiplexed services. Without a PLT, the first MPT chooses the
 package; an unrelated MPT alone does not switch it. Seeking preserves the
 selection, and opening a new file resets it.
 
+After pins exist, audio is matched by asset identity or a known component tag;
+a recycled demux index cannot redirect an unrelated track into an old pin.
+Service changes update the source format behind that logical pin, and later
+22.2ch input switches to PCM decoding. Automatic video changes wait for a RAP,
+mark discontinuity, and update dimensions without rebasing the segment timeline;
+the new asset's HEVC configuration is rebuilt from its in-band parameter sets,
+and a format change the decoder refuses keeps the announced type.
+Scheduled captions from removed or changed assets are invalidated before reuse.
+
 ## Regression Tests
 
 Build Release first, then run from the repository root:
@@ -188,6 +197,9 @@ and terminal video errors delivered through the real graph event sink.
 They also exercise single-cut end bounds, seek preroll and audio gating,
 relative/incremental stop positions, JSON key ordering, and reopening original
 media after an edit using generated MMT/TLV files.
+Track-transition tests feed serialized MPTs through the demuxer and check recycled
+audio indices, format changes across services, automatic video RAP recovery and
+resolution changes, and invalidation of old scheduled captions.
 
 ## Non-destructive edits (`.mmtsedit`)
 
