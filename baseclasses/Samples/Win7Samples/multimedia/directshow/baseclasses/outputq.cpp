@@ -671,7 +671,10 @@ HRESULT COutputQueue::ReceiveMultiple (
                     m_hr = m_pInputPin->ReceiveMultiple(m_ppSamples,
                                                         m_nBatched,
                                                         &nDone);
-                    if (m_receiveResult)
+                    //  Same policy as the queued path: a flushing or
+                    //  terminating queue keeps its own HRESULT. Here the queue
+                    //  lock is held, so the policy must not block or re-enter.
+                    if (m_receiveResult && !m_bFlushing && !m_bTerminate)
                         m_hr = m_receiveResult(m_receiveContext, m_hr);
                 } else {
                     nDone = 0;

@@ -16,7 +16,12 @@ class COutputQueue : public CCritSec
 public:
     // Optional receive-result policy. Called after the downstream Receive,
     // before its result becomes sticky; the context must outlive the queue.
-    // The callback must not call back into the queue or change graph state.
+    // The callback must not call back into the queue and must not block: a
+    // graph event notification is allowed, waiting on another thread is not,
+    // because that thread may be stopping this queue. It is skipped while the
+    // queue is flushing or terminating, so a flushing HRESULT stays sticky.
+    // On the queued path it runs with no queue lock held; on the direct
+    // (unqueued) path the caller's queue lock is still held.
     typedef HRESULT (*ReceiveResultCallback)(void* context, HRESULT result);
     //  Constructor
     COutputQueue(IPin      *pInputPin,          //  Pin to send stuff to
