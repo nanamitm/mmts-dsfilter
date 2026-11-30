@@ -672,9 +672,20 @@ HRESULT CMmtTlvOutputPin::DeliverSample(
     if (m_isVideo && m_videoFormatChanged) {
         CMediaType updated;
         hr = GetMediaType(0, &updated);
-        if (SUCCEEDED(hr)) hr = pSample->SetMediaType(&updated);
-        if (SUCCEEDED(hr)) hr = CBaseOutputPin::SetMediaType(&updated);
-        if (FAILED(hr)) { pSample->Release(); return hr; }
+        // Ask before attaching. A forced type the decoder refuses comes back as
+        // a failed Receive, which the queue's result policy reports as
+        // EC_ERRORABORT. Keeping the announced type is recoverable instead:
+        // HEVC carries its parameter sets in band.
+        const HRESULT accept = (SUCCEEDED(hr) && m_Connected)
+            ? m_Connected->QueryAccept(&updated) : E_FAIL;
+        if (accept == S_OK) {
+            hr = pSample->SetMediaType(&updated);
+            if (SUCCEEDED(hr)) hr = CBaseOutputPin::SetMediaType(&updated);
+            if (FAILED(hr)) { pSample->Release(); return hr; }
+        } else {
+            LogPinMsg(L"MMT/TLV Video format change rejected: QueryAccept=0x%08X; keeping the current type\n",
+                      accept);
+        }
         m_videoFormatChanged = false;
     }
     if (IsAudio() && m_audioFormatChanged) {

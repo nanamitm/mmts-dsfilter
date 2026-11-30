@@ -96,6 +96,10 @@ private:
     // needed as decoder preroll; only its decode timestamp can request a jump.
     bool EditMapPts(REFERENCE_TIME absPts, REFERENCE_TIME& programOut,
                     bool video = false, bool* preroll = nullptr, REFERENCE_TIME absDts = -1);
+    // Set when a service change discarded the old asset's parameter sets, so
+    // the next complete RAP has to supply the replacement.
+    bool m_refreshHevcExtradata{false};
+    std::vector<uint8_t> m_hevcRefreshAccum;
     static void ExtractHevcParamSets(const std::vector<uint8_t>& annexb,
                                      std::vector<uint8_t>& out,
                                      int* width = nullptr,

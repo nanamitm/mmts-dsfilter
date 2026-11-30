@@ -1930,6 +1930,8 @@ STDMETHODIMP CMmtTlvSplitter::Load(LPCOLESTR pszFileName, const AM_MEDIA_TYPE*)
     m_sourceDuration = 0;
     m_virtualStart = 0;
     m_virtualEnd = 0;
+    m_refreshHevcExtradata = false;
+    m_hevcRefreshAccum.clear();
     m_editSegments.clear();
     m_curSegment = 0;
     m_curSegmentBase = 0;
@@ -3995,6 +3997,8 @@ void CMmtTlvSplitter::CreatePins()
         // MPT/PLT changes run on the producer. Reset only its partial AU and
         // decoder state: queued samples from the old asset keep their order.
         m_hevcExtradata.clear();
+        m_refreshHevcExtradata = true;
+        m_hevcRefreshAccum.clear();
         if (selected && selected->width > 0 && selected->height > 0) {
             m_videoWidth = selected->width;
             m_videoHeight = selected->height;
@@ -4053,6 +4057,31 @@ void CMmtTlvSplitter::CreatePins()
                     ToSegmentTime(SubtitleProgramTime(*sample.indexed.stop), m_segmentStart) <= subtitleClock;
             });
             PumpScheduledSubtitleSamples(subtitleClock);
+            // A new asset's parameter sets only arrive in band. Rebuild the
+            // extradata from the first access unit that carries them, or the pin
+            // would announce a config-less type until the file is opened again.
+            // The producer flags keyframes, but a RAP is recognised from the NAL
+            // types, so every complete AU is scanned while this is pending.
+            if (m_refreshHevcExtradata) {
+                constexpr size_t kMaxParamSetScan = 1u << 20;
+                if (first) m_hevcRefreshAccum.clear();
+                if (m_hevcRefreshAccum.size() + sz <= kMaxParamSetScan)
+                    m_hevcRefreshAccum.insert(m_hevcRefreshAccum.end(), d, d + sz);
+                else
+                    m_hevcRefreshAccum.clear(); // too large to be an AU; wait for the next RAP
+                if (last) {
+                    std::vector<uint8_t> extra;
+                    ExtractHevcParamSets(m_hevcRefreshAccum, extra);
+                    m_hevcRefreshAccum.clear();
+                    if (!extra.empty()) {
+                        m_hevcExtradata = extra;
+                        m_refreshHevcExtradata = false;
+                        videoPin->SetHevcExtradata(extra);
+                        LogMsg(L"MMT/TLV Splitter: HEVC extradata rebuilt from in-band parameter sets (%zu bytes)\n",
+                               extra.size());
+                    }
+                }
+            }
             videoPin->DeliverSample(key, samplePts, sampleDts, first, last, d, sz, preroll);
         });
 

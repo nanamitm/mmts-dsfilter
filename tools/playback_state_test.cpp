@@ -549,6 +549,15 @@ static void videoPacket(Fixture& f, uint16_t pid, double pts, bool rap, bool fir
     mfu.data={0,0,1,static_cast<uint8_t>(rap?0x26:0x02),1,0x80};
     f.filter->m_handler.onVideoData(*stream,mfu);
 }
+// A RAP whose access unit carries VPS/SPS/PPS, the way a new asset announces
+// its configuration in band. The payloads are headers only, not a coded frame.
+static void videoParamSetPacket(Fixture& f, uint16_t pid, double pts) {
+    const auto* stream=f.filter->m_demuxer.getStream(pid); require(stream!=nullptr,"registered video asset");
+    MmtTlv::MfuData mfu{}; mfu.pts=mfu.dts=static_cast<uint64_t>(pts*90000);
+    mfu.isFirstFragment=mfu.isLastFragment=true;
+    mfu.data={0,0,1,0x40,1,0x80, 0,0,1,0x42,1,0x80, 0,0,1,0x44,1,0x80, 0,0,1,0x26,1,0x80};
+    f.filter->m_handler.onVideoData(*stream,mfu);
+}
 struct SubtitleBranch {
     CaptureFilter* sink;
     CMmtTlvOutputPin* pin;
@@ -649,6 +658,15 @@ static void testTrackTransitions() {
         videoPacket(f,0x200,4,false); videoPacket(f,0x200,5,true); f.count(4);
         require(f.sink->pin->snapshot().back().discontinuity &&
                 f.filter->m_handler.isSelectedVideoStream(0),"reused video packet with changed tag resets RAP and selection metadata");
+        videoParamSetPacket(f,0x200,6); f.count(5);
+        CMediaType rebuilt; f.video->GetMediaType(0,&rebuilt);
+        require(rebuilt.FormatLength()>sizeof(VIDEOINFOHEADER2),
+                "the new asset's in-band parameter sets restore the announced extradata");
+        f.sink->pin->rejectTypeChanges=true;
+        f.video->SetVideoInfo(1280,720);
+        videoParamSetPacket(f,0x200,7); f.count(6);
+        require(f.sink->pin->snapshot().back().width==0,
+                "a refused video type change delivers the sample without attaching the new type");
     }
     {
         Fixture f; initialTracks(f); SubtitleBranch captions(f);

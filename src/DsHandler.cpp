@@ -423,8 +423,14 @@ int CFilterDemuxerHandler::audioStreamIndexFor(const MmtTlv::MmtStream& stream) 
     auto it = FindAudioTrack(m_audioStreams, info);
     // A core index can be recycled after an asset disappears. Once pins are
     // fixed, it is not an identity and must never select an unrelated pin.
-    if (it == m_audioStreams.end() && m_audioStreamListLocked)
+    if (it == m_audioStreams.end() && m_audioStreamListLocked) {
+        static volatile LONG s_audioUnknownTrackLogs = 0;
+        if (InterlockedIncrement(&s_audioUnknownTrackLogs) <= 8) {
+            LogMsg(L"MMT/TLV Audio dropped, no logical pin owns this track: packetId=0x%04X componentTag=%d streamIndex=%d\n",
+                   info.packetId, info.componentTag, streamIndex);
+        }
         return -1;
+    }
     if (it == m_audioStreams.end() || it->streamIndex < 0 || it->streamIndex == streamIndex)
         return streamIndex;
 

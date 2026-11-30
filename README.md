@@ -157,7 +157,9 @@ After pins exist, audio is matched by asset identity or a known component tag;
 a recycled demux index cannot redirect an unrelated track into an old pin.
 Service changes update the source format behind that logical pin, and later
 22.2ch input switches to PCM decoding. Automatic video changes wait for a RAP,
-mark discontinuity, and update dimensions without rebasing the segment timeline.
+mark discontinuity, and update dimensions without rebasing the segment timeline;
+the new asset's HEVC configuration is rebuilt from its in-band parameter sets,
+and a format change the decoder refuses keeps the announced type.
 Scheduled captions from removed or changed assets are invalidated before reuse.
 
 ## Regression Tests
