@@ -22,7 +22,11 @@ audio, and ARIB B24 subtitle streams as DirectShow output pins.
   5.1ch, the 5.1ch one stereo), and the pin's media type is updated on the next
   sample. A decoder that refuses the new type keeps the old one.
 - Supports DirectShow seeking through `IMediaSeeking`.
+- Playback is normal speed only; `SetRate` rejects unsupported rates instead of
+  reporting a change that the downstream segment cannot apply.
 - Queues downstream delivery to avoid renderer/decoder blocking the demuxer.
+- Temporary downstream state/flushing rejections do not poison the output
+  queue. Terminal video/subtitle receive failures report `EC_ERRORABORT`.
 - Stops producing for an audio pin whose downstream keeps rejecting samples, so
   a pin the player does not play costs no decode time on the demux thread. A
   flush, seek or new segment lets that pin try again.
@@ -177,6 +181,10 @@ The capture sink inspects timestamps and sample flags; it does not decode HEVC
 or AAC and does not replace playback/seek checks in MPC-BE or MPC-HC with real
 recordings. The runners require Visual Studio C++ tools and the Release build's
 v143 toolset and object files.
+
+Playback tests also cover rejected reloads while active or connected, rate
+rejection, queued recovery after temporary downstream rejection, EOS recovery,
+and terminal video errors delivered through the real graph event sink.
 
 ## Non-destructive edits (`.mmtsedit`)
 

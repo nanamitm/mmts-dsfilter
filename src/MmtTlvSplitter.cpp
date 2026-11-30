@@ -1960,6 +1960,12 @@ STDMETHODIMP CMmtTlvSplitter::Load(LPCOLESTR pszFileName, const AM_MEDIA_TYPE*)
 {
     if (!pszFileName) return E_POINTER;
     CAutoLock lock(&m_pinLock);
+    // Load replaces the demux state and deletes the old pins. Neither the
+    // producer nor a connected downstream may still be using them.
+    if (m_State != State_Stopped || m_hThread)
+        return VFW_E_NOT_STOPPED;
+    for (auto* pin : m_pins)
+        if (pin->IsConnected()) return VFW_E_ALREADY_CONNECTED;
     ConfigureMmtsDebugLoggingFromIni();
     const std::wstring requestedPath = pszFileName;
     const bool loadEdit = IsMmtsEditPath(requestedPath);
@@ -4634,7 +4640,7 @@ void CMmtTlvSplitter::DemuxLoop()
     // Sample timestamps are also normalised to 0-based (see CreatePins callbacks),
     // so the segment time and sample times share the same [0, m_duration] range.
     for (auto* pin : m_pins)
-        pin->DeliverNewSegment(seekTarget, m_stopPos.load(std::memory_order_acquire), m_rate);
+        pin->DeliverNewSegment(seekTarget, m_stopPos.load(std::memory_order_acquire), 1.0);
 
     std::vector<uint8_t> buf;
     buf.reserve(kChunk * 2);
@@ -4914,15 +4920,16 @@ STDMETHODIMP CMmtTlvSplitter::GetAvailable(LONGLONG* pEarliest, LONGLONG* pLates
 
 STDMETHODIMP CMmtTlvSplitter::SetRate(double dRate)
 {
-    if (dRate <= 0.0) return E_INVALIDARG;
-    m_rate = dRate;
-    return S_OK;
+    if (!std::isfinite(dRate) || dRate <= 0.0) return E_INVALIDARG;
+    // Samples and segments currently use normal-speed timestamps. Do not
+    // acknowledge a rate that the running downstream segment cannot honor.
+    return dRate == 1.0 ? S_OK : E_NOTIMPL;
 }
 
 STDMETHODIMP CMmtTlvSplitter::GetRate(double* pdRate)
 {
     if (!pdRate) return E_POINTER;
-    *pdRate = m_rate;
+    *pdRate = 1.0;
     return S_OK;
 }
 

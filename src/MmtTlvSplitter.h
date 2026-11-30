@@ -161,7 +161,6 @@ private:
     std::streamsize m_fileSize{0};
     bool m_audioUnsupported{false};
     bool m_limitAudioToSelected{false};
-    double m_rate{1.0};
     REFERENCE_TIME m_seekTarget{0};    // position to seek to (relative, 0 = start)
     REFERENCE_TIME m_segmentStart{0};  // media-time start of the active segment
     std::atomic<bool> m_waitingForVideoRap{false};
