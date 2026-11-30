@@ -90,14 +90,23 @@ static HRESULT UnregisterExtension(const WCHAR* extension)
     if (r == ERROR_FILE_NOT_FOUND || r == ERROR_PATH_NOT_FOUND) return S_OK;
     if (r != ERROR_SUCCESS) return HRESULT_FROM_WIN32(r);
 
-    WCHAR owner[ARRAYSIZE(kClsidStr)] = {};
-    DWORD type = 0, bytes = sizeof(owner);
+    // One WCHAR of slack so a value stored without its terminator can still be
+    // terminated here; the query size stays at our own, so a longer value comes
+    // back as ERROR_MORE_DATA instead.
+    WCHAR owner[ARRAYSIZE(kClsidStr) + 1] = {};
+    DWORD type = 0, bytes = sizeof(owner) - sizeof(WCHAR);
     r = RegQueryValueExW(hKey, kSourceFilterValue, nullptr, &type,
                          reinterpret_cast<BYTE*>(owner), &bytes);
-    // A replacement registration (including a longer/non-string value) is
-    // not ours. Never remove unrelated values or subkeys, even in our key.
-    if (r == ERROR_SUCCESS && type == REG_SZ && bytes == sizeof(owner) &&
-        owner[ARRAYSIZE(owner) - 1] == L'\0' && _wcsicmp(owner, kClsidStr) == 0) {
+    // A replacement registration (a different CLSID, a longer value or a
+    // non-string type) is not ours. Never remove unrelated values or subkeys,
+    // even in our key.
+    bool ours = false;
+    if (r == ERROR_SUCCESS && type == REG_SZ && bytes >= sizeof(WCHAR) &&
+        bytes <= sizeof(owner) - sizeof(WCHAR) && bytes % sizeof(WCHAR) == 0) {
+        owner[bytes / sizeof(WCHAR)] = L'\0';
+        ours = _wcsicmp(owner, kClsidStr) == 0;
+    }
+    if (ours) {
         r = RegDeleteValueW(hKey, kSourceFilterValue);
     } else if (r == ERROR_SUCCESS || r == ERROR_MORE_DATA) {
         r = ERROR_SUCCESS;

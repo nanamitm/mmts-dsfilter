@@ -11,7 +11,9 @@ try {
             # execute regsvr32 or change any real registration in this test.
             $mock = [regex]::Replace($source, '(?m)^"%regsvr%"[^\r\n]*', "cmd.exe /c exit $code")
             if ($mock -eq $source) { throw 'Could not replace regsvr32 invocation' }
-            $mock = $mock.Replace('pause >NUL', 'rem No pause in test')
+            $withoutPause = $mock.Replace('pause >NUL', 'rem No pause in test')
+            if ($withoutPause -eq $mock) { throw 'Could not disable the pause; the test would wait for input' }
+            $mock = $withoutPause
             $script = Join-Path $fixture "${action}-${code}.cmd"
             $mock | Set-Content -LiteralPath $script -Encoding ascii
             $output = (& $script 2>&1) -join "`n"
@@ -29,3 +31,6 @@ try {
     if ((Split-Path -Parent ([IO.Path]::GetFullPath($fixture))) -ne ([IO.Path]::GetTempPath()).TrimEnd('\')) { throw 'Unsafe fixture path' }
     Remove-Item -LiteralPath $fixture -Recurse -Force
 }
+# The mocks exit non-zero by design. Leaving that in $LASTEXITCODE would fail a
+# CI step that ends with this script, and any caller that inspects it.
+$global:LASTEXITCODE = 0

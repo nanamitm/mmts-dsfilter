@@ -6,7 +6,8 @@
 #include <string>
 #include <cwctype>
 
-struct Key { std::wstring owner; DWORD type = REG_SZ; bool value = true; bool unrelated = true; };
+struct Key { std::wstring owner; DWORD type = REG_SZ; bool value = true; bool unrelated = true;
+             bool terminated = true; };
 static std::map<std::wstring, Key> keys;
 static LONG openError = ERROR_SUCCESS, queryError = ERROR_SUCCESS, deleteError = ERROR_SUCCESS;
 static HRESULT classResult = S_OK;
@@ -23,7 +24,7 @@ static LONG WINAPI TestQuery(HKEY key, LPCWSTR, LPDWORD, LPDWORD type, LPBYTE da
     const auto& entry = *reinterpret_cast<Key*>(key);
     if (!entry.value) return ERROR_FILE_NOT_FOUND;
     *type = entry.type;
-    DWORD needed = static_cast<DWORD>((entry.owner.size() + 1) * sizeof(WCHAR));
+    DWORD needed = static_cast<DWORD>((entry.owner.size() + (entry.terminated ? 1 : 0)) * sizeof(WCHAR));
     if (*size < needed) return ERROR_MORE_DATA;
     *size = needed;
     memcpy(data, entry.owner.c_str(), needed);
@@ -68,6 +69,12 @@ int main() {
     keys[Path(L".mmts")].owner = L"{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}";
     keys[Path(L".mmtsedit")].owner = std::wstring(200, L'x');
     Check(TestUnregisterServer() == S_OK && keys[Path(L".mmts")].value && keys[Path(L".mmtsedit")].value, "preserve replacement and oversized registrations");
+    Reset();
+    keys[Path(L".mmts")].owner = kClsidStr;
+    keys[Path(L".mmts")].terminated = false; // written by a tool that omitted it
+    keys[Path(L".mmtsedit")].owner = kClsidStr;
+    Check(TestUnregisterServer() == S_OK && !keys[Path(L".mmts")].value &&
+          !keys[Path(L".mmtsedit")].value, "an unterminated CLSID value is still ours");
     Reset();
     auto lower = std::wstring(kClsidStr);
     for (auto& c : lower) c = static_cast<wchar_t>(towlower(c));

@@ -13,6 +13,6 @@ cd /d "$PSScriptRoot"
 cl /nologo /EHsc /std:c++20 /utf-8 /I"..\src" /I"..\..\dantto4k\src" subtitle_state_test.cpp ..\src\TtmlAdapter.cpp ..\..\dantto4k\src\ttml\parser.cpp ..\..\dantto4k\src\ttml\resolver.cpp ..\..\dantto4k\src\ttml\style.cpp ..\..\dantto4k\src\pugixml.cpp /Fo:obj\ /Fe:subtitle_state_test.exe
 if errorlevel 1 exit /b 1
 "$PSScriptRoot\subtitle_state_test.exe"
-"@ | Set-Content -LiteralPath $batch -Encoding ascii
+"@ | Set-Content -LiteralPath $batch -Encoding oem
 & $batch
 exit $LASTEXITCODE
