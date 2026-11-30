@@ -49,7 +49,9 @@ COutputQueue::COutputQueue(
              BOOL          bBatchExact,        //  Batch exactly to BatchSize
              LONG          lListSize,
              DWORD         dwPriority,
-             bool          bFlushingOpt        // flushing optimization
+             bool          bFlushingOpt,       // flushing optimization
+             ReceiveResultCallback receiveResult,
+             void*         receiveContext
             ) : m_lBatchSize(lBatchSize),
                 m_bBatchExact(bBatchExact && (lBatchSize > 1)),
                 m_hThread(NULL),
@@ -67,7 +69,9 @@ COutputQueue::COutputQueue(
                 m_bFlushingOpt(bFlushingOpt),
                 m_bTerminate(FALSE),
                 m_hEventPop(NULL),
-                m_hr(S_OK)
+                m_hr(S_OK),
+                m_receiveResult(receiveResult),
+                m_receiveContext(receiveContext)
 {
     ASSERT(m_lBatchSize > 0);
 
@@ -317,6 +321,16 @@ DWORD COutputQueue::ThreadProc()
                 HRESULT hr = m_pInputPin->ReceiveMultiple(m_ppSamples,
                                                           lNumberToSend,
                                                           &nProcessed);
+                // The filter may recover a transient rejection or report a
+                // terminal error. Never hold the queue lock while notifying it.
+                if (m_receiveResult) {
+                    bool flushing;
+                    {
+                        CAutoLock lck(this);
+                        flushing = m_bFlushing || m_bTerminate;
+                    }
+                    if (!flushing) hr = m_receiveResult(m_receiveContext, hr);
+                }
                 /*  Don't overwrite a flushing state HRESULT */
                 CAutoLock lck(this);
                 if (m_hr == S_OK) {
@@ -657,6 +671,8 @@ HRESULT COutputQueue::ReceiveMultiple (
                     m_hr = m_pInputPin->ReceiveMultiple(m_ppSamples,
                                                         m_nBatched,
                                                         &nDone);
+                    if (m_receiveResult)
+                        m_hr = m_receiveResult(m_receiveContext, m_hr);
                 } else {
                     nDone = 0;
                 }

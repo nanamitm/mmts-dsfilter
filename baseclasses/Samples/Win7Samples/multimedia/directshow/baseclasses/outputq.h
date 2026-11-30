@@ -14,6 +14,10 @@ typedef CGenericList<IMediaSample> CSampleList;
 class COutputQueue : public CCritSec
 {
 public:
+    // Optional receive-result policy. Called after the downstream Receive,
+    // before its result becomes sticky; the context must outlive the queue.
+    // The callback must not call back into the queue or change graph state.
+    typedef HRESULT (*ReceiveResultCallback)(void* context, HRESULT result);
     //  Constructor
     COutputQueue(IPin      *pInputPin,          //  Pin to send stuff to
                  __inout HRESULT *phr,          //  'Return code'
@@ -26,7 +30,9 @@ public:
                                 DEFAULTCACHE,
                  DWORD      dwPriority =        //  Priority of thread to create
                                 THREAD_PRIORITY_NORMAL,
-                 bool       bFlushingOpt = false // flushing optimization
+                 bool       bFlushingOpt = false, // flushing optimization
+                 ReceiveResultCallback receiveResult = NULL,
+                 void*      receiveContext = NULL
                 );
     ~COutputQueue();
 
@@ -130,6 +136,8 @@ protected:
 
     //  Deferred 'return code'
     HRESULT volatile         m_hr;
+    ReceiveResultCallback const m_receiveResult;
+    void* const             m_receiveContext;
 
     // an event that can be fired after every deliver
     HANDLE m_hEventPop;

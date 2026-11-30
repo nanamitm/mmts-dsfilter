@@ -418,6 +418,22 @@ HRESULT CMmtTlvOutputPin::DecideBufferSize(IMemAllocator* pAlloc, ALLOCATOR_PROP
     return hr;
 }
 
+HRESULT CMmtTlvOutputPin::OnReceiveResult(void* context, HRESULT result)
+{
+    // A downstream state transition may reject a sample temporarily. Keeping
+    // that result in COutputQueue would discard every later sample and EOS.
+    if (result == VFW_E_WRONG_STATE || result == S_FALSE)
+        return S_OK;
+
+    auto* pin = static_cast<CMmtTlvOutputPin*>(context);
+    // Unused audio branches are deliberately suppressed by DeliverSample.
+    // A failed video/subtitle branch instead needs a graph-visible abort,
+    // including when the failure happens on the final queued sample.
+    if (FAILED(result) && !pin->IsAudio())
+        pin->Filter()->NotifyEvent(EC_ERRORABORT, result, 0);
+    return result;
+}
+
 HRESULT CMmtTlvOutputPin::Active()
 {
     m_accum.clear();
@@ -457,7 +473,10 @@ HRESULT CMmtTlvOutputPin::Active()
             1,
             FALSE,
             m_isVideo ? 256 : 512,
-            THREAD_PRIORITY_NORMAL);
+            THREAD_PRIORITY_NORMAL,
+            false,
+            OnReceiveResult,
+            this);
         if (FAILED(hr)) {
             delete m_pQueue;
             m_pQueue = nullptr;

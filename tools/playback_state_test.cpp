@@ -11,6 +11,7 @@
 #include <iostream>
 #include <mutex>
 #include <thread>
+#include <limits>
 
 static unsigned checks = 0;
 static void require(bool condition, const char* message) {
@@ -34,9 +35,19 @@ public:
     HRESULT CheckMediaType(const CMediaType*) override { return S_OK; }
     std::atomic<unsigned> begins{0};
     std::atomic<bool> failReceive{false}; // Stand in for a connected pin nothing plays.
+    std::atomic<HRESULT> receiveResult{S_OK};
+    std::atomic<unsigned> receiveCalls{0}, ends{0}, segments{0};
+    std::atomic<double> segmentRate{0};
     STDMETHODIMP BeginFlush() override { ++begins; return CBaseInputPin::BeginFlush(); }
+    STDMETHODIMP NewSegment(REFERENCE_TIME start, REFERENCE_TIME stop, double rate) override {
+        segmentRate = rate; ++segments;
+        return CBaseInputPin::NewSegment(start, stop, rate);
+    }
+    STDMETHODIMP EndOfStream() override { ++ends; return S_OK; }
     STDMETHODIMP Receive(IMediaSample* sample) override {
-        if (failReceive) return E_FAIL;
+        const HRESULT result = failReceive ? E_FAIL : receiveResult.load();
+        ++receiveCalls;
+        if (result != S_OK) return result;
         REFERENCE_TIME start, stop;
         const HRESULT hr = sample->GetTime(&start, &stop);
         if (FAILED(hr)) return hr;
@@ -138,6 +149,113 @@ static DWORD WINAPI waitingWorker(LPVOID context) {
     auto& state = *static_cast<WorkerState*>(context);
     WaitForSingleObject(state.stop, INFINITE); state.exited = true; return 0;
 }
+
+// Use the real graph event sink: queue failures can occur after the producer
+// has already queued its final sample/EOS, with no later Receive to see them.
+struct EventGraph {
+    IFilterGraph* graph{nullptr};
+    IMediaEvent* events{nullptr};
+    IBaseFilter* source;
+    explicit EventGraph(IBaseFilter* filter) : source(filter) {
+        require(SUCCEEDED(CoCreateInstance(CLSID_FilterGraph, nullptr, CLSCTX_INPROC_SERVER,
+            IID_IFilterGraph, reinterpret_cast<void**>(&graph))), "create event graph");
+        require(SUCCEEDED(graph->QueryInterface(IID_IMediaEvent, reinterpret_cast<void**>(&events))),
+                "get graph events");
+        require(SUCCEEDED(graph->AddFilter(source, L"MMTS test source")), "attach graph event sink");
+    }
+    ~EventGraph() {
+        graph->RemoveFilter(source); events->Release(); graph->Release();
+    }
+    bool takeError(HRESULT& error) {
+        long code; LONG_PTR first, second;
+        while (events->GetEvent(&code, &first, &second, 0) == S_OK) {
+            events->FreeEventParams(code, first, second);
+            if (code == EC_ERRORABORT) { error = static_cast<HRESULT>(first); return true; }
+        }
+        return false;
+    }
+};
+
+static void testPlaybackLifecycle(const std::wstring& directory) {
+    const std::wstring media = directory + L"\\lifecycle_fixture.mmts";
+    makeMap(media);
+    {
+        HRESULT hr = S_OK; CMmtTlvSplitter filter(nullptr, &hr);
+        require(SUCCEEDED(filter.Load(media.c_str(), nullptr)), "initial stopped Load succeeds");
+        require(SUCCEEDED(filter.Pause()), "pause source before reload attempt");
+        const HANDLE worker = filter.m_hThread;
+        require(filter.Load(L"must-not-replace-current-file.mmts", nullptr) == VFW_E_NOT_STOPPED,
+                "paused Load is rejected before changing shared state");
+        require(filter.m_filename == media && filter.m_hThread == worker,
+                "rejected paused Load preserves file and worker");
+        require(SUCCEEDED(filter.Run(0)), "run source before reload attempt");
+        require(filter.Load(media.c_str(), nullptr) == VFW_E_NOT_STOPPED,
+                "running Load is rejected");
+        require(SUCCEEDED(filter.Stop()), "stop source after rejected reload");
+        require(SUCCEEDED(filter.Load(media.c_str(), nullptr)), "stopped disconnected reload succeeds");
+    }
+    {
+        Fixture fixture; auto& filter = *fixture.filter;
+        filter.m_filename = media;
+        const auto pins = filter.m_pins;
+        require(filter.Load(L"must-not-replace-current-file.mmts", nullptr) == VFW_E_ALREADY_CONNECTED,
+                "connected stopped Load is rejected before opening a new file");
+        require(filter.m_pins == pins && filter.m_filename == media,
+                "rejected connected Load preserves pins and filename");
+        fixture.feed(0, 0, true); fixture.count(1);
+    }
+    {
+        Fixture fixture; auto& filter = *fixture.filter;
+        filter.m_filename = media;
+        require(SUCCEEDED(filter.Pause()), "start normal-speed segment");
+        require(waitFor([&] { return fixture.sink->pin->segments.load() != 0; }), "receive initial segment");
+        require(filter.SetRate(2.0) == E_NOTIMPL && filter.SetRate(0.5) == E_NOTIMPL,
+                "unsupported speeds are not acknowledged");
+        for (double rate : {0.0, -1.0, std::numeric_limits<double>::infinity(),
+                            std::numeric_limits<double>::quiet_NaN()})
+            require(filter.SetRate(rate) == E_INVALIDARG, "invalid speeds are rejected");
+        double rate = 0;
+        require(filter.SetRate(1.0) == S_OK && filter.GetRate(&rate) == S_OK && rate == 1.0,
+                "reported speed remains normal after rejected changes");
+        require(fixture.sink->pin->segmentRate == 1.0, "downstream and reported speeds agree");
+    }
+    for (HRESULT rejection : {VFW_E_WRONG_STATE, S_FALSE}) {
+        Fixture fixture; EventGraph graph(fixture.filter);
+        fixture.sink->pin->receiveResult = rejection;
+        fixture.feed(0, 0, true);
+        require(waitFor([&] { return fixture.sink->pin->receiveCalls.load() == 1; }),
+                "downstream rejects first queued sample");
+        fixture.sink->pin->receiveResult = S_OK;
+        fixture.feed(1, 1, true); fixture.count(1);
+        fixture.video->DeliverEOS();
+        require(waitFor([&] { return fixture.sink->pin->ends.load() == 1; }),
+                "EOS follows recovery from a transient rejection");
+        HRESULT error = S_OK;
+        require(!graph.takeError(error), "transient rejection does not abort graph");
+    }
+    {
+        Fixture fixture; EventGraph graph(fixture.filter);
+        fixture.sink->pin->receiveResult = E_FAIL;
+        fixture.feed(0, 0, true);
+        fixture.video->DeliverEOS();
+        HRESULT error = S_OK;
+        require(waitFor([&] { return graph.takeError(error); }) && error == E_FAIL,
+                "terminal failure on final video sample aborts graph with original error");
+    }
+    {
+        Fixture fixture; EventGraph graph(fixture.filter);
+        fixture.audioSink->pin->failReceive = true;
+        const uint8_t frame[] = {0xFF, 0xF1, 0x4C, 0x80, 0x00, 0x1F, 0xFC};
+        fixture.audio->DeliverSample(true, 0, 0, true, true, frame, sizeof(frame));
+        require(waitFor([&] { return fixture.audioSink->pin->receiveCalls.load() == 1; }),
+                "unused audio branch rejects a queued sample");
+        require(waitFor([&] {
+            return fixture.audio->DeliverSample(true, 0, 0, true, true, frame, sizeof(frame)) == E_FAIL;
+        }), "audio rejection reaches producer after the result policy runs");
+        HRESULT error = S_OK;
+        require(!graph.takeError(error), "an unused audio branch does not abort graph");
+    }
+}
 // A superimpose is an overlay over the running captions, not an alternative to
 // them, but a text subtitle track is exclusive downstream. These lock in that
 // its cues reach the caption pin rather than a track of their own.
@@ -183,6 +301,7 @@ int wmain(int argc, wchar_t** argv) {
     const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     try {
         require(SUCCEEDED(com), "COM startup");
+        testPlaybackLifecycle(argv[1]);
         constexpr REFERENCE_TIME sec = 10000000;
         {
             // A 4:3/50fps service must carry its attributes through connection

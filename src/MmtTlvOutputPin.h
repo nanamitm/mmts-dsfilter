@@ -108,6 +108,7 @@ public:
     STDMETHODIMP Enable(long lIndex, DWORD dwFlags) override;
 
 private:
+    static HRESULT OnReceiveResult(void* context, HRESULT result);
     CMmtTlvSplitter* Filter() const
         { return reinterpret_cast<CMmtTlvSplitter*>(m_pFilter); }
 
