@@ -20,6 +20,10 @@ tools/obj/
 tools/*.exe
 artifacts/
 
+# Scratch directory for investigation probes, their logs and test fixtures.
+# tools/run_subtitle_file_index_test.ps1 writes work/playback-state here.
+work/
+
 # Native build artifacts
 *.ax
 *.dll
