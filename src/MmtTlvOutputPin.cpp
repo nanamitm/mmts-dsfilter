@@ -689,6 +689,15 @@ HRESULT CMmtTlvOutputPin::DeliverSample(
             if (accept == S_OK) {
                 pSample->SetMediaType(&updated);
                 CBaseOutputPin::SetMediaType(&updated);
+            } else if (*updated.Subtype() != *m_mt.Subtype()) {
+                // ADTS channel metadata can be stale while its headers remain
+                // usable. PCM/LATM/AAC container changes cannot use that fallback.
+                m_audioFormatChanged = true;
+                m_deliverySuppressed = true;
+                LogPinMsg(L"MMT/TLV Audio container change rejected: streamIndex=%d QueryAccept=0x%08X; suppressing incompatible samples\n",
+                          m_audioStreamIndex, accept);
+                pSample->Release();
+                return VFW_E_TYPE_NOT_ACCEPTED;
             }
             LogPinMsg(L"MMT/TLV Audio format change: streamIndex=%d, format=%s, channels=%d, rate=%d, extra=%zu, QueryAccept=0x%08X\n",
                       m_audioStreamIndex,

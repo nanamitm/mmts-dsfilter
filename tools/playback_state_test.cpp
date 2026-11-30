@@ -12,6 +12,10 @@
 #include <mutex>
 #include <thread>
 #include <limits>
+#include "mpt.h"
+#include "plt.h"
+#include "mhStreamIdentificationDescriptor.h"
+#include "mhAudioComponentDescriptor.h"
 
 static unsigned checks = 0;
 static void require(bool condition, const char* message) {
@@ -27,6 +31,7 @@ struct Captured {
     REFERENCE_TIME pts; bool preroll; bool discontinuity;
     REFERENCE_TIME stop; REFERENCE_TIME framePeriod; DWORD aspectX; DWORD aspectY;
     WORD channels; // from an attached WAVEFORMATEX, 0 when the sample carried none
+    LONG width, height; // from an attached video type
 };
 class CapturePin : public CBaseInputPin {
 public:
@@ -34,6 +39,10 @@ public:
         : CBaseInputPin(NAME("Capture input"), filter, lock, hr, L"Input") {}
     HRESULT CheckMediaType(const CMediaType*) override { return S_OK; }
     std::atomic<unsigned> begins{0};
+    std::atomic<bool> rejectTypeChanges{false};
+    STDMETHODIMP QueryAccept(const AM_MEDIA_TYPE* type) override {
+        return rejectTypeChanges ? S_FALSE : CBaseInputPin::QueryAccept(type);
+    }
     std::atomic<bool> failReceive{false}; // Stand in for a connected pin nothing plays.
     std::atomic<HRESULT> receiveResult{S_OK};
     std::atomic<unsigned> receiveCalls{0}, ends{0}, segments{0};
@@ -52,19 +61,20 @@ public:
         const HRESULT hr = sample->GetTime(&start, &stop);
         if (FAILED(hr)) return hr;
         std::lock_guard<std::mutex> guard(mutex);
-        REFERENCE_TIME period=0; DWORD aspectX=0, aspectY=0; WORD channels=0;
+        REFERENCE_TIME period=0; DWORD aspectX=0, aspectY=0; WORD channels=0; LONG width=0, height=0;
         AM_MEDIA_TYPE* updated=nullptr;
         if (sample->GetMediaType(&updated)==S_OK && updated) {
             if (updated->formattype==FORMAT_VideoInfo2 && updated->cbFormat>=sizeof(VIDEOINFOHEADER2)) {
                 const auto* video=reinterpret_cast<const VIDEOINFOHEADER2*>(updated->pbFormat);
                 period=video->AvgTimePerFrame; aspectX=video->dwPictAspectRatioX; aspectY=video->dwPictAspectRatioY;
+                width=video->bmiHeader.biWidth; height=video->bmiHeader.biHeight;
             } else if (updated->formattype==FORMAT_WaveFormatEx && updated->cbFormat>=sizeof(WAVEFORMATEX)) {
                 channels=reinterpret_cast<const WAVEFORMATEX*>(updated->pbFormat)->nChannels;
             }
             DeleteMediaType(updated);
         }
         samples.push_back({start, sample->IsPreroll() == S_OK, sample->IsDiscontinuity() == S_OK,
-                           stop, period, aspectX, aspectY, channels});
+                           stop, period, aspectX, aspectY, channels, width, height});
         return S_OK;
     }
     std::vector<Captured> snapshot() {
@@ -455,6 +465,211 @@ static void testEditAndSeek(const std::wstring& directory) {
         require(start==100*sec && stop==100*sec,"overflow and duration clamping precede incremental stop calculation");
     }
 }
+template<class T> struct ReviewDescriptor : T {
+    ReviewDescriptor() : T() { this->descriptorTag=T::kDescriptorTag; this->descriptorLength=0; }
+};
+static void trackAsset(MmtTlv::Mpt& m, uint32_t type, uint16_t pid, int tag, int mode=3) {
+    MmtTlv::Mpt::Asset asset{}; asset.assetType=type;
+    MmtTlv::MmtGeneralLocationInfo location{}; location.locationType=0; location.packetId=pid;
+    asset.locationInfos.push_back(location);
+    auto id=std::make_unique<ReviewDescriptor<MmtTlv::MhStreamIdentificationDescriptor>>(); id->componentTag=tag;
+    asset.descriptors.list.push_back(std::move(id));
+    if(type==MmtTlv::AssetType::mp4a) {
+        auto desc=std::make_unique<ReviewDescriptor<MmtTlv::MhAudioComponentDescriptor>>();
+        desc->componentTag=tag; desc->componentType=mode; desc->samplingRate=7;
+        asset.descriptors.list.push_back(std::move(desc));
+    } else if(type==MmtTlv::AssetType::hev1) {
+        auto desc=std::make_unique<ReviewDescriptor<MmtTlv::VideoComponentDescriptor>>();
+        desc->componentTag=tag; desc->videoResolution=mode; desc->videoFrameRate=9; desc->videoAspectRatio=3;
+        asset.descriptors.list.push_back(std::move(desc));
+    }
+    m.assets.push_back(std::move(asset));
+}
+static void publishMpt(Fixture& f, const MmtTlv::Mpt& mpt) {
+    using MmtTlv::Common::WriteStream;
+    WriteStream body; body.put8U(0); body.put8U(static_cast<uint8_t>(mpt.mmtPackageIdByte.size())); body.write(mpt.mmtPackageIdByte);
+    body.putBe16U(0); body.put8U(static_cast<uint8_t>(mpt.assets.size()));
+    for(const auto& asset:mpt.assets) {
+        WriteStream desc;
+        for(const auto& d:asset.descriptors.list) {
+            desc.putBe16U(d->getDescriptorTag());
+            if(d->getDescriptorTag()==0x8011) {
+                auto* value=static_cast<const MmtTlv::MhStreamIdentificationDescriptor*>(d.get());
+                desc.put8U(2); desc.putBe16U(value->componentTag);
+            } else if(d->getDescriptorTag()==0x8014) {
+                auto* value=static_cast<const MmtTlv::MhAudioComponentDescriptor*>(d.get());
+                desc.put8U(10); desc.put8U(2); desc.put8U(value->componentType); desc.putBe16U(value->componentTag);
+                desc.put8U(0x11); desc.put8U(0); desc.put8U(0x0E); desc.write({0x6A,0x70,0x6E});
+            } else {
+                auto* value=static_cast<const MmtTlv::VideoComponentDescriptor*>(d.get());
+                desc.put8U(8); desc.put8U((value->videoResolution<<4)|value->videoAspectRatio); desc.put8U(value->videoFrameRate);
+                desc.putBe16U(value->componentTag); desc.put8U(0); desc.write({0x6A,0x70,0x6E});
+            }
+        }
+        body.put8U(0); body.putBe32U(0); body.put8U(0); body.putBe32U(asset.assetType);
+        body.put8U(0); body.put8U(1); body.put8U(0); body.putBe16U(asset.locationInfos[0].packetId);
+        body.putBe16U(static_cast<uint16_t>(desc.getData().size())); body.write(desc.getData());
+    }
+    WriteStream table; table.put8U(0x20); table.put8U(0); table.putBe16U(static_cast<uint16_t>(body.getData().size())); table.write(body.getData());
+    WriteStream pa; pa.put8U(0); pa.put8U(0); pa.putBe16U(0); pa.put8U(0); pa.putBe32U(static_cast<uint32_t>(1+table.getData().size())); pa.put8U(0); pa.write(table.getData());
+    static uint32_t sequence=0;
+    WriteStream packet; packet.putBe16U(0); packet.put8U(0x61); packet.put8U(0); packet.put8U(2); packet.putBe16U(0);
+    packet.putBe32U(0); packet.putBe32U(++sequence); packet.write(pa.getData());
+    WriteStream tlv; tlv.put8U(0x7F); tlv.put8U(3); tlv.putBe16U(static_cast<uint16_t>(packet.getData().size())); tlv.write(packet.getData());
+    MmtTlv::Common::ReadStream input(tlv.getData()); require(f.filter->m_demuxer.demux(input)==MmtTlv::DemuxStatus::Ok,"wire MPT parses");
+}
+static void initialTracks(Fixture& f) {
+    MmtTlv::Mpt initial{}; initial.mmtPackageIdByte={0,1};
+    trackAsset(initial,MmtTlv::AssetType::hev1,0x100,0,6);
+    trackAsset(initial,MmtTlv::AssetType::mp4a,0x101,0x10);
+    trackAsset(initial,MmtTlv::AssetType::hev1,0x102,1,5);
+    trackAsset(initial,MmtTlv::AssetType::mp4a,0x103,0x11);
+    f.filter->m_handler.setAudioStreamListLocked(true);
+    f.filter->m_handler.setRequireAdtsConvertibleAudio(true);
+    publishMpt(f,initial);
+}
+static void audioPacket(Fixture& f, uint16_t pid) {
+    const auto* stream=f.filter->m_demuxer.getStream(pid); require(stream!=nullptr,"core registered audio stream");
+    MmtTlv::MfuData mfu{}; mfu.pts=mfu.dts=90000; mfu.isFirstFragment=mfu.isLastFragment=true;
+    mfu.data={0x56,0xE0,12,0x40,0,0x11,0x90,0,8,0,0x20,0,0,0,0};
+    // The LATM case checks routing with an incomplete frame, not codec sound.
+    if (stream->is22_2chAudio()) mfu.data.resize(3);
+    f.filter->m_handler.onAudioData(*stream,mfu);
+}
+
+static void switchService(Fixture& f, uint16_t service) {
+    MmtTlv::Plt plt{}; MmtTlv::Plt::Entry entry{};
+    entry.mmtPackageIdByte={0,static_cast<uint8_t>(service)}; entry.locationInfos.locationType=0;
+    plt.entries.push_back(std::move(entry)); f.filter->m_handler.onPlt(plt);
+}
+static void videoPacket(Fixture& f, uint16_t pid, double pts, bool rap, bool first=true, bool last=true) {
+    const auto* stream=f.filter->m_demuxer.getStream(pid); require(stream!=nullptr,"registered video asset");
+    MmtTlv::MfuData mfu{}; mfu.pts=mfu.dts=static_cast<uint64_t>(pts*90000);
+    mfu.isFirstFragment=first; mfu.isLastFragment=last;
+    mfu.data={0,0,1,static_cast<uint8_t>(rap?0x26:0x02),1,0x80};
+    f.filter->m_handler.onVideoData(*stream,mfu);
+}
+struct SubtitleBranch {
+    CaptureFilter* sink;
+    CMmtTlvOutputPin* pin;
+    explicit SubtitleBranch(Fixture& f) {
+        HRESULT hr=S_OK; sink=new CaptureFilter(&hr); sink->NonDelegatingAddRef();
+        pin=new CMmtTlvOutputPin(MmtTlvPinKind::Subtitle,&hr,f.filter,&f.filter->m_pinLock,L"Caption",4);
+        pin->SetSubtitleComponentTag(0x30); f.filter->m_pins.push_back(pin);
+        require(SUCCEEDED(pin->Connect(sink->pin,nullptr)) && SUCCEEDED(pin->Active()),"connect subtitle branch");
+    }
+    ~SubtitleBranch() {
+        pin->DeliverBeginFlush(); pin->DeliverEndFlush(); pin->Inactive();
+        pin->Disconnect(); sink->pin->Disconnect(); sink->NonDelegatingRelease();
+    }
+};
+static void queueCaption(Fixture& f, uint16_t pid) {
+    const auto streams=f.filter->m_handler.getSubtitleStreams();
+    const auto found=std::find_if(streams.begin(),streams.end(),[&](const auto& s){return s.packetId==pid;});
+    require(found!=streams.end(),"caption belongs to declared asset");
+    CMmtTlvSplitter::ScheduledSubtitleSample cue{}; cue.info=*found;
+    cue.start=10000000; cue.stop=20000000; cue.assText="scheduled-caption";
+    f.filter->m_scheduledSubtitleSamples.push_back(std::move(cue));
+}
+static void testTrackTransitions() {
+    {
+        Fixture f; initialTracks(f);
+        MmtTlv::Mpt changed{}; changed.mmtPackageIdByte={0,1};
+        trackAsset(changed,MmtTlv::AssetType::hev1,0x100,0,6);
+        trackAsset(changed,MmtTlv::AssetType::mp4a,0x150,0x12);
+        trackAsset(changed,MmtTlv::AssetType::hev1,0x102,1,5);
+        trackAsset(changed,MmtTlv::AssetType::mp4a,0x103,0x11);
+        trackAsset(changed,MmtTlv::AssetType::mp4a,0x160,0x10); publishMpt(f,changed);
+        require(f.filter->m_demuxer.getStream(0x150)->getStreamIndex()==1,"core recycles removed asset index");
+        audioPacket(f,0x150); audioPacket(f,0x160);
+        require(waitFor([&]{return f.audioSink->pin->snapshot().size()==1;}),"unknown tag cannot share a known logical audio pin");
+        const auto info=f.filter->m_handler.getAudioStream(1);
+        require(info && info->packetId==0x160 && info->componentTag==0x10 &&
+                f.filter->m_handler.getSelectedAudioStreamIndex()==1,"audio metadata and selection follow tag with stable pin index");
+    }
+    {
+        Fixture f; initialTracks(f); audioPacket(f,0x101);
+        require(waitFor([&]{return f.audioSink->pin->snapshot().size()==1;}),"deliver original audio");
+        switchService(f,2);
+        MmtTlv::Mpt changed{}; changed.mmtPackageIdByte={0,2};
+        trackAsset(changed,MmtTlv::AssetType::hev1,0x200,0,6);
+        trackAsset(changed,MmtTlv::AssetType::mp4a,0x201,0x10,17); publishMpt(f,changed);
+        const auto info=f.filter->m_handler.getAudioStream(1);
+        require(info && info->packetId==0x201 && info->latm && info->channels==24,
+                "new service updates source format behind the existing audio pin");
+        // Transport payload is synthetic: inspect routing/type, not decoded sound.
+        audioPacket(f,0x201);
+        CMediaType type; require(f.audio->GetMediaType(0,&type)==S_OK && *type.Subtype()==MEDIASUBTYPE_PCM &&
+            !f.filter->m_latmPcmDecoders.empty(),"later 22.2ch input selects PCM decoding instead of old AAC passthrough");
+        const uint8_t pcm[4]={};
+        require(SUCCEEDED(f.audio->DeliverSample(true,20000000,20000000,true,true,pcm,sizeof(pcm))),"deliver PCM with changed type");
+        require(waitFor([&]{return f.audioSink->pin->snapshot().size()>=2;}),"new output type reaches downstream");
+        const auto data=f.audioSink->pin->snapshot();
+        require(data.back().channels==2 && data.back().discontinuity,"source replacement marks PCM type/discontinuity");
+        const auto oldDecoder=reinterpret_cast<uintptr_t>(f.filter->m_latmPcmDecoders.front().get());
+        switchService(f,3);
+        MmtTlv::Mpt next{}; next.mmtPackageIdByte={0,3};
+        trackAsset(next,MmtTlv::AssetType::hev1,0x300,0,6);
+        trackAsset(next,MmtTlv::AssetType::mp4a,0x301,0x10,17); publishMpt(f,next);
+        audioPacket(f,0x301);
+        require(f.filter->m_latmPcmDecoders.size()==1 &&
+                reinterpret_cast<uintptr_t>(f.filter->m_latmPcmDecoders.front().get())!=oldDecoder,
+                "replaced PCM source receives a fresh decoder instead of old partial/config state");
+    }
+    {
+        Fixture f; f.audioSink->pin->rejectTypeChanges=true; f.audio->SetPcmAudioInfo(48000,2,16);
+        const uint8_t pcm[4]={};
+        require(f.audio->DeliverSample(true,0,0,true,true,pcm,sizeof(pcm))==VFW_E_TYPE_NOT_ACCEPTED &&
+            !f.audio->AcceptsSamples() && f.audioSink->pin->snapshot().empty(),"rejected container change cannot deliver PCM labeled as AAC");
+        f.audioSink->pin->rejectTypeChanges=false;
+        f.audio->DeliverBeginFlush(); f.audio->DeliverEndFlush();
+        require(SUCCEEDED(f.audio->DeliverSample(true,0,0,true,true,pcm,sizeof(pcm))),"flush permits a new type negotiation attempt");
+        require(waitFor([&]{return f.audioSink->pin->snapshot().size()==1;}),"accepted type change resumes delivery");
+    }
+    {
+        Fixture f; initialTracks(f);
+        f.video->SetHevcExtradata({0,0,1,0x40,1});
+        videoPacket(f,0x100,0,true); f.count(1);
+        videoPacket(f,0x100,0.5,false,true,false); // leave an old partial AU
+        switchService(f,2);
+        MmtTlv::Mpt changed{}; changed.mmtPackageIdByte={0,2};
+        trackAsset(changed,MmtTlv::AssetType::hev1,0x200,0,5);
+        trackAsset(changed,MmtTlv::AssetType::mp4a,0x201,0x10); publishMpt(f,changed);
+        videoPacket(f,0x200,1,false,false,true);
+        videoPacket(f,0x200,2,true); f.count(2);
+        const auto data=f.sink->pin->snapshot();
+        require(data.back().pts==20000000 && data.back().discontinuity && data.back().width==1920 && data.back().height==1080,
+                "automatic switch drops non-RAP, marks discontinuity, updates dimensions and preserves timeline");
+        CMediaType type; f.video->GetMediaType(0,&type);
+        require(type.FormatLength()==sizeof(VIDEOINFOHEADER2),"old asset HEVC extradata is removed");
+        publishMpt(f,changed); videoPacket(f,0x200,3,false); f.count(3);
+        require(!f.sink->pin->snapshot().back().discontinuity,"unchanged periodic MPT does not reset the decoder");
+        MmtTlv::Mpt reused{}; reused.mmtPackageIdByte={0,2};
+        trackAsset(reused,MmtTlv::AssetType::hev1,0x200,1,5); publishMpt(f,reused);
+        videoPacket(f,0x200,4,false); videoPacket(f,0x200,5,true); f.count(4);
+        require(f.sink->pin->snapshot().back().discontinuity &&
+                f.filter->m_handler.isSelectedVideoStream(0),"reused video packet with changed tag resets RAP and selection metadata");
+    }
+    {
+        Fixture f; initialTracks(f); SubtitleBranch captions(f);
+        MmtTlv::Mpt old{}; old.mmtPackageIdByte={0,1};
+        trackAsset(old,MmtTlv::AssetType::hev1,0x100,0,6);
+        trackAsset(old,MmtTlv::AssetType::stpp,0x104,0x30);
+        trackAsset(old,MmtTlv::AssetType::stpp,0x105,0x38); publishMpt(f,old);
+        queueCaption(f,0x104); queueCaption(f,0x105); publishMpt(f,old);
+        require(f.filter->m_scheduledSubtitleSamples.size()==2,"unchanged MPT retains both scheduled caption assets");
+        old.assets.pop_back(); publishMpt(f,old);
+        require(f.filter->m_scheduledSubtitleSamples.size()==1 && f.filter->m_scheduledSubtitleSamples[0].info.packetId==0x104,
+                "asset removal invalidates only its scheduled captions");
+        switchService(f,2);
+        require(f.filter->m_scheduledSubtitleSamples.empty(),"PLT service change invalidates old scheduled captions");
+        MmtTlv::Mpt next{}; next.mmtPackageIdByte={0,2};
+        trackAsset(next,MmtTlv::AssetType::hev1,0x200,0,6);
+        trackAsset(next,MmtTlv::AssetType::stpp,0x202,0x30); publishMpt(f,next);
+        queueCaption(f,0x202); f.filter->PumpScheduledSubtitleSamples(10000000);
+        require(waitFor([&]{return captions.sink->pin->snapshot().size()==1;}),"only new-service caption reaches the reused subtitle pin");
+    }
+}
 int wmain(int argc, wchar_t** argv) {
     if (argc != 2) { std::cerr << "Pass the fixture output directory\n"; return 2; }
     const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -462,6 +677,7 @@ int wmain(int argc, wchar_t** argv) {
         require(SUCCEEDED(com), "COM startup");
         testPlaybackLifecycle(argv[1]);
         testEditAndSeek(argv[1]);
+        testTrackTransitions();
         constexpr REFERENCE_TIME sec = 10000000;
         {
             // A 4:3/50fps service must carry its attributes through connection

@@ -157,6 +157,19 @@ static bool SameAudioIdentity(const CFilterDemuxerHandler::AudioStreamInfo& a,
     return true;
 }
 
+template<class Tracks>
+static auto FindAudioTrack(Tracks& tracks, const CFilterDemuxerHandler::AudioStreamInfo& info)
+{
+    auto it = std::find_if(tracks.begin(), tracks.end(), [&](const auto& known) {
+        return SameAudioIdentity(known, info);
+    });
+    if (it == tracks.end() && info.componentTag >= 0)
+        it = std::find_if(tracks.begin(), tracks.end(), [&](const auto& known) {
+            return known.componentTag == info.componentTag;
+        });
+    return it;
+}
+
 long long CFilterDemuxerHandler::toRefTime(int64_t pts, const MmtTlv::MmtStream& stream)
 {
     if (pts == static_cast<int64_t>(MmtTlv::NOPTS_VALUE)) {
@@ -220,8 +233,12 @@ void CFilterDemuxerHandler::ensureVideoSelectionLocked()
         [this](const VideoStreamInfo& info) {
             return info.packetId == m_selectedVideoPacketId;
         });
-    if (selected != m_videoStreams.end())
+    if (selected != m_videoStreams.end()) {
+        // The packet itself can be reused for a different component. Keep
+        // selection metadata current so the producer sees that identity change.
+        m_selectedVideoComponentTag = selected->componentTag;
         return;
+    }
 
     // The selected asset is gone from the MPT. A recording that spans a channel
     // change does exactly this: every asset of the new channel gets a new
@@ -403,16 +420,11 @@ int CFilterDemuxerHandler::audioStreamIndexFor(const MmtTlv::MmtStream& stream) 
     info.componentTag = stream.getComponentTag();
 
     std::lock_guard<std::mutex> lock(m_audioMutex);
-    auto it = std::find_if(m_audioStreams.begin(), m_audioStreams.end(),
-        [&info](const AudioStreamInfo& known) {
-            return SameAudioIdentity(known, info);
-        });
-    if (it == m_audioStreams.end() && info.componentTag >= 0) {
-        it = std::find_if(m_audioStreams.begin(), m_audioStreams.end(),
-            [&info](const AudioStreamInfo& known) {
-                return known.componentTag == info.componentTag;
-            });
-    }
+    auto it = FindAudioTrack(m_audioStreams, info);
+    // A core index can be recycled after an asset disappears. Once pins are
+    // fixed, it is not an identity and must never select an unrelated pin.
+    if (it == m_audioStreams.end() && m_audioStreamListLocked)
+        return -1;
     if (it == m_audioStreams.end() || it->streamIndex < 0 || it->streamIndex == streamIndex)
         return streamIndex;
 
@@ -507,6 +519,7 @@ void CFilterDemuxerHandler::rememberLatmConfig(int streamIndex, const uint8_t* d
 
 bool CFilterDemuxerHandler::shouldProcessAudioStream(int streamIndex) const
 {
+    if (streamIndex < 0) return false;
     std::lock_guard<std::mutex> lock(m_audioMutex);
     if (!m_requireAdtsConvertibleAudio)
         return true;
@@ -663,6 +676,7 @@ void CFilterDemuxerHandler::onPlt(const MmtTlv::Plt& plt)
         m_serviceId = static_cast<uint16_t>(((*first)[first->size() - 2] << 8) | first->back());
     }
     m_hasProgramId = false;
+    if (m_videoSelectionCallback) m_videoSelectionCallback(std::nullopt);
     // A confirmed service change invalidates resources waiting for the old one.
     if (m_subtitleControlCallback) m_subtitleControlCallback({});
 }
@@ -795,8 +809,16 @@ void CFilterDemuxerHandler::onMpt(const MmtTlv::Mpt& mpt)
         ++streamIndex;
     }
 
+    bool videoSelectionChanged = false;
     {
         std::lock_guard<std::mutex> lock(m_videoMutex);
+        const bool hadSelection = m_hasSelectedVideoStream;
+        const uint16_t oldPacketId = m_selectedVideoPacketId;
+        const int oldTag = m_selectedVideoComponentTag;
+        const auto oldVideo = std::find_if(m_videoStreams.begin(), m_videoStreams.end(),
+            [&](const auto& video) { return video.packetId == oldPacketId; });
+        const int oldWidth = oldVideo == m_videoStreams.end() ? 0 : oldVideo->width;
+        const int oldHeight = oldVideo == m_videoStreams.end() ? 0 : oldVideo->height;
         for (auto& info : discoveredVideos) {
             auto it = std::find_if(m_videoStreams.begin(), m_videoStreams.end(),
                 [&info](const VideoStreamInfo& known) {
@@ -844,7 +866,17 @@ void CFilterDemuxerHandler::onMpt(const MmtTlv::Mpt& mpt)
         // An explicit selection survives MPT updates, but only while the asset
         // it points at is still there.
         ensureVideoSelectionLocked();
+        videoSelectionChanged = hadSelection && (m_videoStreams.empty() ||
+            oldPacketId != m_selectedVideoPacketId || oldTag != m_selectedVideoComponentTag);
+        const auto selected = std::find_if(m_videoStreams.begin(), m_videoStreams.end(),
+            [&](const auto& video) { return video.packetId == m_selectedVideoPacketId; });
+        if (hadSelection && selected != m_videoStreams.end() &&
+            (selected->width != oldWidth || selected->height != oldHeight))
+            videoSelectionChanged = true;
     }
+    // The callback may query the selected stream; never call it under the lock.
+    if (videoSelectionChanged && m_videoSelectionCallback)
+        m_videoSelectionCallback(getSelectedVideoStream());
 
     // Update subtitles before audio: the audio block returns early once the
     // audio list is locked after pin creation, and an MPT change that shifts
@@ -897,20 +929,22 @@ void CFilterDemuxerHandler::onMpt(const MmtTlv::Mpt& mpt)
     if (!discovered.empty()) {
         std::lock_guard<std::mutex> lock(m_audioMutex);
         for (auto& info : discovered) {
-            auto it = std::find_if(m_audioStreams.begin(), m_audioStreams.end(),
-                [&info](const AudioStreamInfo& known) {
-                    return SameAudioIdentity(known, info);
-                });
+            auto it = FindAudioTrack(m_audioStreams, info);
             if (it != m_audioStreams.end()) {
                 info.streamIndex = it->streamIndex;
-                if (!it->extraData.empty())
+                if (it->packetId == info.packetId && it->latm == info.latm &&
+                    it->samplingRate == info.samplingRate && it->channels == info.channels)
                     info.extraData = it->extraData;
+            } else if (m_audioStreamListLocked) {
+                info.streamIndex = -1;
             }
         }
 
-        if (m_requireAdtsConvertibleAudio) {
+        if (m_requireAdtsConvertibleAudio || m_audioStreamListLocked) {
             discovered.erase(std::remove_if(discovered.begin(), discovered.end(),
                 [this](const AudioStreamInfo& info) {
+                    if (info.streamIndex < 0) return true;
+                    if (!m_requireAdtsConvertibleAudio) return false;
                     if (info.latm)
                         return false;
                     return std::find(m_adtsConvertibleAudioStreams.begin(),
@@ -930,28 +964,31 @@ void CFilterDemuxerHandler::onMpt(const MmtTlv::Mpt& mpt)
             // channel count the pre-scan saw.
             bool missing = false;
             for (const auto& info : discovered) {
-                auto it = std::find_if(m_audioStreams.begin(), m_audioStreams.end(),
-                    [&info](const AudioStreamInfo& known) {
-                        return SameAudioIdentity(known, info);
-                    });
+                auto it = FindAudioTrack(m_audioStreams, info);
                 if (it == m_audioStreams.end()) {
                     missing = true;
                     continue;
                 }
-                const bool formatChanged = it->samplingRate != info.samplingRate ||
+                const bool formatChanged = it->packetId != info.packetId ||
+                    it->samplingRate != info.samplingRate ||
                     it->channels != info.channels || it->latm != info.latm ||
-                    (!info.extraData.empty() && it->extraData != info.extraData);
+                    it->extraData != info.extraData;
                 if (!formatChanged)
                     continue;
                 LogMsg(L"MMT/TLV Audio format changed in place: streamIndex=%d, packetId=0x%04X, %s %uch %uHz -> %s %uch %uHz\n",
                        it->streamIndex, it->packetId,
                        it->latm ? L"LATM" : L"ADTS", it->channels, it->samplingRate,
                        info.latm ? L"LATM" : L"ADTS", info.channels, info.samplingRate);
+                if (m_hasSelectedAudioStream && m_selectedAudioPacketId == it->packetId) {
+                    m_selectedAudioPacketId = info.packetId;
+                    m_selectedAudioComponentTag = info.componentTag;
+                }
+                it->packetId = info.packetId;
+                it->componentTag = info.componentTag;
                 it->samplingRate = info.samplingRate;
                 it->channels = info.channels;
                 it->latm = info.latm;
-                if (!info.extraData.empty())
-                    it->extraData = info.extraData;
+                it->extraData = info.extraData;
             }
             if (missing) {
                 LogDetail(L"MMT/TLV Audio MPT changed after pin creation; keeping PreScan audio list (%zu stream(s))\n",
@@ -1268,6 +1305,7 @@ void CFilterDemuxerHandler::onAudioData(const MmtTlv::MmtStream& stream, const M
 
     rememberAudioStream(stream);
     const int streamIndex = audioStreamIndexFor(stream);
+    if (streamIndex < 0) return;
 
     {
         std::lock_guard<std::mutex> lock(m_audioMutex);

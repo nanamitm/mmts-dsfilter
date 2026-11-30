@@ -3,6 +3,7 @@
 #include <vector>
 #include <cstdint>
 #include <string>
+#include <optional>
 
 class CMmtTlvSplitter;
 class COutputQueue;
@@ -63,7 +64,19 @@ public:
     void SetAudioInfo(int sampleRate, int channels, int bitdepth = 16, bool latm = false,
                       const std::vector<uint8_t>& extraData = {});
     void SetPcmAudioInfo(int sampleRate, int channels, int bitdepth = 16);
-    void SetHevcExtradata(const std::vector<uint8_t>& extra) { m_hevcExtradata = extra; }
+    void SetHevcExtradata(const std::vector<uint8_t>& extra) {
+        if (m_hevcExtradata == extra) return;
+        m_hevcExtradata = extra;
+        if (IsConnected()) m_videoFormatChanged = true;
+    }
+    // A logical audio pin can follow a new service's packet. Discard partial
+    // data and mark the first sample, without discarding already queued audio.
+    bool SetAudioSourcePacket(uint16_t packetId) {
+        const bool changed = m_audioSourcePacket && *m_audioSourcePacket != packetId;
+        m_audioSourcePacket = packetId;
+        if (changed) ResetForSeek();
+        return changed;
+    }
     void SetTrackName(const std::wstring& name) { m_trackName = name; }
     void SetSubtitleComponentTag(int tag) { m_subtitleComponentTag = tag; }
 
@@ -136,6 +149,7 @@ private:
     bool m_audioLatm{false};
     bool m_audioPcm{false};
     bool m_audioFormatChanged{false};
+    std::optional<uint16_t> m_audioSourcePacket;
     std::vector<uint8_t> m_audioExtraData;
     std::wstring m_trackName;
 

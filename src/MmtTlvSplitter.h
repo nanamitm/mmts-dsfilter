@@ -170,8 +170,7 @@ private:
 
     std::unique_ptr<SubtitleFileIndex> m_subtitleFileIndex;
     struct ScheduledSubtitleSample {
-        int streamIndex{-1};
-        int componentTag{-1};
+        CFilterDemuxerHandler::SubtitleStreamInfo info;
         REFERENCE_TIME start{};
         REFERENCE_TIME stop{};
         std::vector<std::string> assEvents;
