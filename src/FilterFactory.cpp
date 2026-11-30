@@ -81,10 +81,41 @@ static HRESULT RegisterExtension(const WCHAR* extension)
     return HRESULT_FROM_WIN32(r);
 }
 
-static void UnregisterExtension(const WCHAR* extension)
+static HRESULT UnregisterExtension(const WCHAR* extension)
 {
     const std::wstring keyPath = std::wstring(L"Media Type\\Extensions\\") + extension;
-    RegDeleteKeyW(HKEY_CLASSES_ROOT, keyPath.c_str());
+    HKEY hKey = nullptr;
+    LONG r = RegOpenKeyExW(HKEY_CLASSES_ROOT, keyPath.c_str(), 0,
+                          KEY_QUERY_VALUE | KEY_SET_VALUE, &hKey);
+    if (r == ERROR_FILE_NOT_FOUND || r == ERROR_PATH_NOT_FOUND) return S_OK;
+    if (r != ERROR_SUCCESS) return HRESULT_FROM_WIN32(r);
+
+    // One WCHAR of slack so a value stored without its terminator can still be
+    // terminated here; the query size stays at our own, so a longer value comes
+    // back as ERROR_MORE_DATA instead.
+    WCHAR owner[ARRAYSIZE(kClsidStr) + 1] = {};
+    DWORD type = 0, bytes = sizeof(owner) - sizeof(WCHAR);
+    r = RegQueryValueExW(hKey, kSourceFilterValue, nullptr, &type,
+                         reinterpret_cast<BYTE*>(owner), &bytes);
+    // A replacement registration (a different CLSID, a longer value or a
+    // non-string type) is not ours. Never remove unrelated values or subkeys,
+    // even in our key.
+    bool ours = false;
+    if (r == ERROR_SUCCESS && type == REG_SZ && bytes >= sizeof(WCHAR) &&
+        bytes <= sizeof(owner) - sizeof(WCHAR) && bytes % sizeof(WCHAR) == 0) {
+        owner[bytes / sizeof(WCHAR)] = L'\0';
+        ours = _wcsicmp(owner, kClsidStr) == 0;
+    }
+    if (ours) {
+        r = RegDeleteValueW(hKey, kSourceFilterValue);
+    } else if (r == ERROR_SUCCESS || r == ERROR_MORE_DATA) {
+        r = ERROR_SUCCESS;
+    }
+    RegCloseKey(hKey);
+    if (r == ERROR_FILE_NOT_FOUND) r = ERROR_SUCCESS;
+    // Leave an empty extension key in place rather than race with another
+    // component adding values between an emptiness check and key deletion.
+    return HRESULT_FROM_WIN32(r);
 }
 
 // ---------------------------------------------------------------------------
@@ -102,9 +133,13 @@ STDAPI DllRegisterServer()
 
 STDAPI DllUnregisterServer()
 {
-    for (const WCHAR* extension : kExtensions)
-        UnregisterExtension(extension);
-    return AMovieDllRegisterServer2(FALSE);
+    HRESULT firstFailure = S_OK;
+    for (const WCHAR* extension : kExtensions) {
+        HRESULT hr = UnregisterExtension(extension);
+        if (FAILED(hr) && SUCCEEDED(firstFailure)) firstFailure = hr;
+    }
+    HRESULT hr = AMovieDllRegisterServer2(FALSE);
+    return FAILED(firstFailure) ? firstFailure : hr;
 }
 
 // Wire Windows DllMain → BaseClasses DllEntryPoint (which sets g_hInst).

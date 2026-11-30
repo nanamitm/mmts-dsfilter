@@ -52,7 +52,7 @@ Build outputs are intentionally ignored by Git.
 ## Dependencies
 
 - Windows
-- Visual Studio 2022 with C++ desktop workload
+- Visual Studio with C++ desktop workload and the MSVC v143 x64 toolset (VS 2022)
 - Windows SDK
 - `dantto4k` checked out next to this repository:
 
@@ -83,6 +83,11 @@ or:
 ```powershell
 .\build.ps1 -Configuration Release
 ```
+
+The build and test runners inspect all matching Visual Studio installations and
+skip those missing the requested C++ toolset. MSBuild and the regression runners
+use the same explicit compiler version. Install v143 and a Windows SDK through
+Visual Studio Installer even when using a newer Visual Studio release.
 
 The filter is produced as:
 
@@ -172,6 +177,9 @@ Build Release first, then run from the repository root:
 ./tools/run_subtitle_file_index_test.ps1 -Test subtitle_render_test
 ./tools/run_subtitle_file_index_test.ps1 -Test playback_state_test
 ./tools/run_subtitle_file_index_test.ps1 -Test transport_state_test
+./tools/run_subtitle_file_index_test.ps1 -Test registration_test
+./tools/test-build-toolchain.ps1
+./tools/test-registration-scripts.ps1
 ```
 
 The transport state test checks long package IDs, isolation of video/audio/
@@ -200,6 +208,17 @@ media after an edit using generated MMT/TLV files.
 Track-transition tests feed serialized MPTs through the demuxer and check recycled
 audio indices, format changes across services, automatic video RAP recovery and
 resolution changes, and invalidation of old scheduled captions.
+
+The registration test calls production DLL unregistration against an in-memory
+registry, checking ownership, unrelated values, repeated removal and errors.
+The PowerShell checks use isolated fixtures for mixed Visual Studio installations
+and registration-script diagnostics/exit codes; they do not register the filter.
+To create and validate the same ZIP as CI locally, run:
+
+```powershell
+git -C ../dantto4k submodule update --init --depth 1 thirdparty/asio
+./tools/create-release-package.ps1 -Version snapshot-local
+```
 
 ## Non-destructive edits (`.mmtsedit`)
 
@@ -266,12 +285,21 @@ mmts-dsfilter.ini
 Install_mmts-dsfilter_64.cmd
 Uninstall_mmts-dsfilter_64.cmd
 README.md
+Runtime-Requirements.txt
+LICENSE.txt
+BaseClasses-LICENSE.txt
+dantto4k-LICENSE.txt
+pugixml-LICENSE.txt
+Asio-COPYING.txt
+Asio-LICENSE.txt
 FFmpeg-NOTICE.txt
 FFmpeg-LICENSE.txt
 ```
 
 FFmpeg is linked into `mmts-dsfilter.ax`, so the package carries no FFmpeg
-DLLs, only its LGPL notice and license text.
+DLLs. The package includes its LGPL notice and license text, plus the licenses
+for this filter, BaseClasses, dantto4k, pugixml and Asio. Packaging fails if a
+required input or license is missing, and verifies every required ZIP entry.
 
 The workflow can be run manually from GitHub Actions to create an artifact. It
 also publishes the ZIP as a GitHub Release asset when a `v*` tag is pushed, for
@@ -292,7 +320,15 @@ checked out in the sibling `dantto4k` directory.
 
 ## Register
 
-> **Administrator privileges are required.**
+> **Administrator privileges and the x64 Visual C++ runtime are required.**
+
+Before registering, install the latest
+[Microsoft Visual C++ v14 Redistributable (x64)](https://aka.ms/vc14/vc_redist.x64.exe).
+An x86 runtime alone is insufficient. The runtime must be at least as recent as
+the compiler used for the release; see Microsoft's
+[supported downloads](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
+and the packaged `Runtime-Requirements.txt`. Use a 64-bit DirectShow player.
+The release imports `MSVCP140.dll`, `VCRUNTIME140.dll` and `VCRUNTIME140_1.dll`.
 
 From a release package, right-click each script and choose
 **Run as administrator**:
@@ -300,12 +336,17 @@ From a release package, right-click each script and choose
 - `Install_mmts-dsfilter_64.cmd` — registers the filter
 - `Uninstall_mmts-dsfilter_64.cmd` — unregisters the filter
 
-The scripts call `regsvr32` silently and then show a success/failure message.
-Do not delete `mmts-dsfilter.ax`, the bundled FFmpeg DLLs, or
-`mmts-dsfilter.ini` after installation. The installer does not copy files
-anywhere; the filter runs from the release-package folder.
+The scripts call 64-bit `regsvr32` and show a success/failure message. On failure,
+they preserve its exit code and print a command without `/s` for the Windows
+error dialog, plus administrator/runtime troubleshooting steps.
+Do not delete `mmts-dsfilter.ax` or `mmts-dsfilter.ini` after installation.
+The installer does not copy files anywhere; the filter runs from the release-package folder.
 
-For a development build, use an elevated command prompt:
+Unregistration removes only extension values still owned by this filter,
+preserves unrelated values/subkeys, and reports cleanup errors. Empty extension
+keys may remain after removal.
+
+For a development build, use an elevated 64-bit command prompt:
 
 ```cmd
 regsvr32 msvc\x64\Release\mmts-dsfilter.ax

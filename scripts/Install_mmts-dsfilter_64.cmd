@@ -1,22 +1,23 @@
-@cd /d "%~dp0"
-@regsvr32.exe "%~dp0\mmts-dsfilter.ax" /s
-@if %errorlevel% NEQ 0 goto error
-:success
-@echo.
-@echo.
-@echo    Installation succeeded.
-@echo.
-@echo    Please do not delete the mmts-dsfilter.ax file.
-@echo    The installer has not copied the files anywhere.
-@echo    Keep mmts-dsfilter.ini in this folder.
-@echo.
-@goto done
+@echo off
+setlocal
+cd /d "%~dp0"
+set "regsvr=%SystemRoot%\System32\regsvr32.exe"
+if exist "%SystemRoot%\Sysnative\regsvr32.exe" set "regsvr=%SystemRoot%\Sysnative\regsvr32.exe"
+"%regsvr%" /s "%~dp0mmts-dsfilter.ax"
+set "result=%errorlevel%"
+if not "%result%"=="0" goto error
+echo.
+echo Installation succeeded.
+echo Keep mmts-dsfilter.ax and mmts-dsfilter.ini in this folder while registered.
+goto done
 :error
-@echo.
-@echo.
-@echo    Installation failed.
-@echo.
-@echo    You need to right click "Install_mmts-dsfilter_64.cmd" and choose "Run as administrator".
-@echo.
+echo.
+echo Installation failed. regsvr32 exit code: %result%
+echo Run this script as administrator.
+echo Install the Microsoft Visual C++ v14 Redistributable ^(x64^).
+echo See Runtime-Requirements.txt for the official download and requirements.
+echo For the detailed Windows error, run this command in an elevated prompt:
+echo "%regsvr%" "%~dp0mmts-dsfilter.ax"
 :done
-@pause >NUL
+pause >NUL
+exit /b %result%
