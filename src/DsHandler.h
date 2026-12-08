@@ -5,6 +5,7 @@
 #include <map>
 #include <set>
 #include <cstdint>
+#include <string>
 #include "demuxerHandler.h"
 #include "adtsConverter.h"
 #include "additionalAribSubtitleInfo.h"
@@ -134,6 +135,15 @@ public:
     bool selectVideoStreamByListIndex(size_t listIndex);
     bool selectVideoStreamByStreamIndex(int streamIndex);
     std::vector<AudioStreamInfo> getAudioStreams() const;
+    // Language label of an audio asset, from any MPT seen since Load: the
+    // MH-Audio component descriptor's text (UTF-8, e.g. "日本語"), or its
+    // ISO 639 code when the broadcaster sent no text. Empty when unknown.
+    std::string getAudioLanguage(uint16_t packetId, int componentTag) const;
+    // Records a label found outside this handler's own demux, e.g. by a
+    // targeted read at a sidecar map's MPT change. A text never gives way to
+    // a bare code.
+    void rememberAudioLanguage(uint16_t packetId, int componentTag,
+                               const std::string& text, const std::string& code);
     std::vector<SubtitleStreamInfo> getSubtitleStreams() const;
     // Component tag of the subtitle asset sitting at this stream index in the
     // MPT that is currently in force, or -1 when it is not known.
@@ -217,6 +227,14 @@ private:
     int m_selectedAudioComponentTag{-1};
     mutable std::mutex m_audioMutex;
     std::vector<AudioStreamInfo> m_audioStreams;
+    struct AudioLanguage {
+        std::string text;
+        std::string code;
+    };
+    // Keyed by (packetId, componentTag). Guarded by m_audioMutex.
+    std::map<std::pair<uint16_t, int>, AudioLanguage> m_audioLanguages;
+    void rememberAudioLanguageLocked(uint16_t packetId, int componentTag,
+                                     const std::string& text, const std::string& code);
     std::vector<int> m_adtsConvertibleAudioStreams;
     bool m_requireAdtsConvertibleAudio{false};
     bool m_audioStreamListLocked{false};

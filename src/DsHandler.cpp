@@ -17,6 +17,7 @@
 #include <windows.h>
 #include <strsafe.h>
 #include <algorithm>
+#include <cstring>
 #include <climits>
 #include <numeric>
 #include <ctime>
@@ -777,6 +778,13 @@ void CFilterDemuxerHandler::onMpt(const MmtTlv::Mpt& mpt)
 
     std::vector<VideoStreamInfo> discoveredVideos;
     std::vector<AudioStreamInfo> discovered;
+    struct DiscoveredLanguage {
+        uint16_t packetId;
+        int componentTag;
+        std::string text;
+        std::string code;
+    };
+    std::vector<DiscoveredLanguage> discoveredLanguages;
     std::vector<SubtitleStreamInfo> discoveredSubtitles;
     int streamIndex = 0;
 
@@ -832,6 +840,8 @@ void CFilterDemuxerHandler::onMpt(const MmtTlv::Mpt& mpt)
             AudioStreamInfo info;
             info.streamIndex = assetIndex;
             info.packetId = packetId;
+            std::string languageText;
+            std::string languageCode;
 
             for (const auto& descriptor : asset.descriptors.list) {
                 switch (descriptor->getDescriptorTag()) {
@@ -848,11 +858,15 @@ void CFilterDemuxerHandler::onMpt(const MmtTlv::Mpt& mpt)
                     info.samplingRate = audio->getConvertedSamplingRate();
                     info.channels = AudioDescriptorChannels(*audio);
                     info.latm = audio->is22_2chAudio();
+                    languageText = audio->text;
+                    languageCode.assign(audio->language1, strnlen(audio->language1, 3));
                     break;
                 }
                 }
             }
 
+            if (!languageText.empty() || !languageCode.empty())
+                discoveredLanguages.push_back({info.packetId, info.componentTag, languageText, languageCode});
             discovered.push_back(info);
         } else if (asset.assetType == MmtTlv::AssetType::stpp) {
             SubtitleStreamInfo info;
@@ -997,6 +1011,11 @@ void CFilterDemuxerHandler::onMpt(const MmtTlv::Mpt& mpt)
 
     if (!discovered.empty()) {
         std::lock_guard<std::mutex> lock(m_audioMutex);
+        // Languages are kept even after the stream list is locked: a track
+        // that first appears mid-recording still gets its label.
+        for (const auto& language : discoveredLanguages)
+            rememberAudioLanguageLocked(language.packetId, language.componentTag,
+                                        language.text, language.code);
         for (auto& info : discovered) {
             auto it = FindAudioTrack(m_audioStreams, info);
             if (it != m_audioStreams.end()) {
@@ -1111,6 +1130,41 @@ std::vector<CFilterDemuxerHandler::AudioStreamInfo> CFilterDemuxerHandler::getAu
     return m_audioStreams;
 }
 
+std::string CFilterDemuxerHandler::getAudioLanguage(uint16_t packetId, int componentTag) const
+{
+    std::lock_guard<std::mutex> lock(m_audioMutex);
+    auto it = m_audioLanguages.find({packetId, componentTag});
+    // A recording that spans a channel change carries the same logical track
+    // under another packetId; the component tag still names it.
+    if (it == m_audioLanguages.end() && componentTag >= 0) {
+        it = std::find_if(m_audioLanguages.begin(), m_audioLanguages.end(),
+            [componentTag](const auto& entry) { return entry.first.second == componentTag; });
+    }
+    if (it == m_audioLanguages.end())
+        return {};
+    return it->second.text.empty() ? it->second.code : it->second.text;
+}
+
+void CFilterDemuxerHandler::rememberAudioLanguage(uint16_t packetId, int componentTag,
+                                                  const std::string& text, const std::string& code)
+{
+    std::lock_guard<std::mutex> lock(m_audioMutex);
+    rememberAudioLanguageLocked(packetId, componentTag, text, code);
+}
+
+void CFilterDemuxerHandler::rememberAudioLanguageLocked(uint16_t packetId, int componentTag,
+                                                        const std::string& text, const std::string& code)
+{
+    if (text.empty() && code.empty())
+        return;
+    auto& language = m_audioLanguages[{packetId, componentTag}];
+    // The first MPT of a programme can carry the code without the text.
+    if (!text.empty())
+        language.text = text;
+    if (!code.empty())
+        language.code = code;
+}
+
 std::vector<CFilterDemuxerHandler::SubtitleStreamInfo> CFilterDemuxerHandler::getSubtitleStreams() const
 {
     std::lock_guard<std::mutex> lock(m_subtitleMutex);
@@ -1163,6 +1217,7 @@ void CFilterDemuxerHandler::resetAudioSelection()
     m_selectedAudioPacketId = 0;
     m_selectedAudioComponentTag = -1;
     m_audioStreams.clear();
+    m_audioLanguages.clear();
     m_adtsConvertibleAudioStreams.clear();
     m_requireAdtsConvertibleAudio = false;
     m_audioStreamListLocked = false;

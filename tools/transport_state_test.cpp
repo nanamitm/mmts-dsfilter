@@ -1,3 +1,4 @@
+#include <cstring>
 #include <optional>
 #include <vector>
 // MmtStream keeps its descriptor tables private to MmtTlvDemuxer, and the
@@ -146,6 +147,27 @@ static void testAudioFormatInPlace() {
     changed->componentType=0b10001; handler.onMpt(mpt); info=handler.getAudioStream(0);
     require(info && info->latm && info->channels==24,"a locked audio list follows a switch to 22.2ch LATM");
 }
+static void testAudioLanguage() {
+    CFilterDemuxerHandler handler; MmtTlv::Mpt mpt{}; mpt.mmtPackageIdByte = {0,1};
+    addAsset(mpt,MmtTlv::AssetType::mp4a,0x110,16);
+    auto descriptor = std::make_unique<TestDescriptor<MmtTlv::MhAudioComponentDescriptor>>();
+    descriptor->componentTag=16; descriptor->samplingRate=0b111; descriptor->componentType=0b00011;
+    std::memcpy(descriptor->language1,"jpn",4);
+    auto* audio=descriptor.get(); mpt.assets.back().descriptors.list.push_back(std::move(descriptor));
+    require(handler.getAudioLanguage(0x110,16).empty(),"an unseen audio asset has no language");
+    handler.onMpt(mpt);
+    require(handler.getAudioLanguage(0x110,16)=="jpn","a descriptor without text falls back to its ISO 639 code");
+    audio->text="\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E"; handler.onMpt(mpt);
+    require(handler.getAudioLanguage(0x110,16)==audio->text,"the broadcaster's text names the language");
+    audio->text.clear(); handler.onMpt(mpt);
+    require(handler.getAudioLanguage(0x110,16)=="\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E","a later code-only MPT keeps the known text");
+    require(handler.getAudioLanguage(0x210,16)=="\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E","another channel's packet under the same tag shares the label");
+    handler.setAudioStreamListLocked(true);
+    handler.rememberAudioLanguage(0x111,17,"\xE8\x8B\xB1\xE8\xAA\x9E","eng");
+    require(handler.getAudioLanguage(0x111,17)=="\xE8\x8B\xB1\xE8\xAA\x9E","a label read outside the demux is kept after the list is locked");
+    handler.resetAudioSelection();
+    require(handler.getAudioLanguage(0x110,16).empty(),"a new file forgets the old labels");
+}
 static void feedPackage(MmtTlv::MmtTlvDemuxer& demuxer, uint32_t sequence, bool replace) {
     using MmtTlv::Common::WriteStream;
     WriteStream body; body.put8U(0); body.put8U(2); body.putBe16U(1); body.putBe16U(0); body.put8U(2);
@@ -252,7 +274,7 @@ int main() {
     try {
         testServiceId({0,2}, 2); testServiceId({1,0,2}, 2);
         testServiceId({0,1,0,2}, 2); testServiceId({1,2,3,4,0x12,0x34}, 0x1234);
-        testPackages(); testVideoAttributes(); testAudioFormatInPlace(); testStableCoreIndices(); testTimingExtrapolation();
-        std::cout << "Transport state tests passed: package identity, service isolation, PLT transitions, audio format changes, seek selection and timing extrapolation\n"; return 0;
+        testPackages(); testVideoAttributes(); testAudioFormatInPlace(); testAudioLanguage(); testStableCoreIndices(); testTimingExtrapolation();
+        std::cout << "Transport state tests passed: package identity, service isolation, PLT transitions, audio format changes, audio languages, seek selection and timing extrapolation\n"; return 0;
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }
