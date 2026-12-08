@@ -1919,11 +1919,30 @@ STDMETHODIMP CMmtTlvSplitter::Load(LPCOLESTR pszFileName, const AM_MEDIA_TYPE*)
     for (auto* pin : m_pins)
         if (pin->IsConnected()) return VFW_E_ALREADY_CONNECTED;
     ConfigureMmtsDebugLoggingFromIni();
+    LogMsg(L"MMT/TLV Splitter: Load called for %s\n", pszFileName);
+
     const std::wstring requestedPath = pszFileName;
     const bool loadEdit = IsMmtsEditPath(requestedPath);
-    m_filename = loadEdit ? MediaPathForEditPath(requestedPath) : requestedPath;
+    const std::wstring targetFilename = loadEdit ? MediaPathForEditPath(requestedPath) : requestedPath;
+
+    // Validate the target media file before mutating any filter state so a
+    // failed Load() leaves the previously loaded state intact.
+    std::ifstream tmp(targetFilename, std::ios::binary | std::ios::ate);
+    if (!tmp.is_open())
+        return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+    const std::streamsize fileSize = static_cast<std::streamsize>(tmp.tellg());
+    tmp.close();
+    if (fileSize <= 0)
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+
+    m_filename = targetFilename;
+    m_fileSize = fileSize;
     m_handler.reset();
     m_handler.resetAudioSelection();
+    m_latmPcmDecoders.clear();
+    m_hevcExtradata.clear();
+    m_firstPts = -1;
+    m_duration = 0;
     m_videoWidth = 3840;
     m_videoHeight = 2160;
     m_audioUnsupported = false;
@@ -1947,19 +1966,7 @@ STDMETHODIMP CMmtTlvSplitter::Load(LPCOLESTR pszFileName, const AM_MEDIA_TYPE*)
     m_waitingForVideoRap.store(false, std::memory_order_release);
     ClearDeferredSubtitleDocuments();
     m_subtitleFileIndex.reset();
-
-    LogMsg(L"MMT/TLV Splitter: Load called for %s\n", pszFileName);
-
-    // Get file size
-    std::ifstream tmp(m_filename, std::ios::binary | std::ios::ate);
-    bool openOk = tmp.is_open();
-    if (!openOk)
-        return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
-    m_fileSize = static_cast<std::streamsize>(tmp.tellg());
-    tmp.close();
-    if (m_fileSize <= 0)
-        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-    LogMsg(L"MMT/TLV Splitter: File open status = %d, size = %I64d bytes\n", openOk, m_fileSize);
+    LogMsg(L"MMT/TLV Splitter: File open status = 1, size = %I64d bytes\n", m_fileSize);
 
     if (loadEdit)
         LoadSidecarEdit(requestedPath);
@@ -2049,12 +2056,19 @@ void CMmtTlvSplitter::LoadSidecarEdit(const std::wstring& editPath)
 void CMmtTlvSplitter::LoadSidecarMap()
 {
     m_hasSidecarMap = false;
-    m_mapDuration = 0;
-    m_mapFirstVideoPts = -1;
+    mapDuration = 0;
+    mapFirstVideoPts = -1;
     m_sidecarMapTracks.clear();
     m_sidecarMapMptChanges.clear();
     m_sidecarMapRapPoints.clear();
     m_sidecarMapSeekPoints.clear();
+
+    REFERENCE_TIME mapDuration = 0;
+    REFERENCE_TIME mapFirstVideoPts = -1;
+    std::vector<SidecarMapTrack> mapTracks;
+    std::vector<SidecarMapMptChange> mapMptChanges;
+    std::vector<SidecarMapPoint> mapRapPoints;
+    std::vector<SidecarMapPoint> mapSeekPoints;
 
     const std::wstring mapPath = SidecarMapPathFor(m_filename);
     std::ifstream ifs(mapPath, std::ios::binary);
@@ -2143,9 +2157,9 @@ void CMmtTlvSplitter::LoadSidecarMap()
 
         sourceSize = static_cast<long long>(binarySourceSize);
         if (durationMs > 0)
-            m_mapDuration = static_cast<REFERENCE_TIME>(durationMs) * 10000LL;
+            mapDuration = static_cast<REFERENCE_TIME>(durationMs) * 10000LL;
         if (firstVideoPtsMs >= 0)
-            m_mapFirstVideoPts = static_cast<REFERENCE_TIME>(firstVideoPtsMs) * 10000LL;
+            mapFirstVideoPts = static_cast<REFERENCE_TIME>(firstVideoPtsMs) * 10000LL;
 
         std::vector<SidecarMapTrack> binaryTracks;
         binaryTracks.reserve(trackCount);
@@ -2199,7 +2213,7 @@ void CMmtTlvSplitter::LoadSidecarMap()
             binaryTracks.push_back(track);
             if ((track.type == "audio" || track.type == "subtitle") &&
                 track.streamIndex >= 0 && track.packetId != 0) {
-                m_sidecarMapTracks.push_back(track);
+                mapTracks.push_back(track);
             }
         }
 
@@ -2236,7 +2250,7 @@ void CMmtTlvSplitter::LoadSidecarMap()
                 change.tracks.push_back(binaryTracks[trackIndex]);
             }
             if (change.offset >= 0 && !change.tracks.empty())
-                m_sidecarMapMptChanges.push_back(change);
+                mapMptChanges.push_back(change);
         }
 
         const std::streamsize mediaFileSize = m_fileSize;
@@ -2245,10 +2259,13 @@ void CMmtTlvSplitter::LoadSidecarMap()
             uint64_t offset = 0;
             if (!ReadPod(ifs, timeMs) || !ReadPod(ifs, offset))
                 return false;
+            if (timeMs < 0 || !IsValidMmtsMapPtsMs(timeMs) ||
+                offset > static_cast<uint64_t>(LLONG_MAX) ||
+                !IsValidMmtsMapOffset(static_cast<long long>(offset), mediaFileSize))
+                return false;
             point.time = static_cast<REFERENCE_TIME>(timeMs) * 10000LL;
             point.offset = static_cast<long long>(offset);
-            return timeMs >= 0 && IsValidMmtsMapPtsMs(timeMs) &&
-                   IsValidMmtsMapOffset(point.offset, mediaFileSize);
+            return true;
         };
         for (uint32_t i = 0; i < rapCount; ++i) {
             SidecarMapPoint point;
@@ -2257,7 +2274,7 @@ void CMmtTlvSplitter::LoadSidecarMap()
                 return;
             }
             if (point.time >= 0 && point.offset >= 0)
-                m_sidecarMapRapPoints.push_back(point);
+                mapRapPoints.push_back(point);
         }
         for (uint32_t i = 0; i < seekCount; ++i) {
             SidecarMapPoint point;
@@ -2266,12 +2283,14 @@ void CMmtTlvSplitter::LoadSidecarMap()
                 return;
             }
             if (point.time >= 0 && point.offset >= 0)
-                m_sidecarMapSeekPoints.push_back(point);
+                mapSeekPoints.push_back(point);
         }
     } else {
         ifs.clear();
         ifs.seekg(0);
         std::getline(ifs, magic);
+        if (!magic.empty() && magic.back() == '\r')
+            magic.pop_back();
         if (magic != "MMTSMAP 1") {
         LogMsg(L"MMT/TLV Splitter: mmtsmap ignored, bad magic: %s\n", mapPath.c_str());
         return;
@@ -2291,18 +2310,29 @@ void CMmtTlvSplitter::LoadSidecarMap()
 
             SidecarMapTrack track;
             track.type = type;
-            track.streamIndex = static_cast<int>(ParseInt64Value(fields[0], -1));
+            const long long streamIndex = ParseInt64Value(fields[0], -1);
             const long long packetId = ParseInt64Value(fields[1], 0);
-            if (packetId < 0 || packetId > 0xFFFF)
+            const long long componentTag = ParseInt64Value(fields[2], -1);
+            if (streamIndex < 0 || streamIndex > INT_MAX ||
+                packetId < 0 || packetId > 0xFFFF ||
+                componentTag < -1 || componentTag > 0xFFFF)
                 continue;
+            track.streamIndex = static_cast<int>(streamIndex);
             track.packetId = static_cast<uint16_t>(packetId);
-            track.componentTag = static_cast<int>(ParseInt64Value(fields[2], -1));
+            track.componentTag = static_cast<int>(componentTag);
             if (isAudio) {
-                track.samplingRate = static_cast<uint32_t>(ParseInt64Value(fields[3], 0));
+                const long long rate = ParseInt64Value(fields[3], -1);
+                if (rate < 0 || rate > 768000)
+                    continue;
+                track.samplingRate = static_cast<uint32_t>(rate);
                 track.latm = ParseInt64Value(fields[4], 0) != 0;
                 if (fields.size() >= 7) {
-                    track.audioMode = static_cast<uint8_t>(ParseInt64Value(fields[5], 0));
-                    track.channels = static_cast<uint16_t>(ParseInt64Value(fields[6], 0));
+                    const long long audioMode = ParseInt64Value(fields[5], -1);
+                    const long long channels = ParseInt64Value(fields[6], -1);
+                    if (audioMode < 0 || audioMode > 0xFF || channels < 0 || channels > 64)
+                        continue;
+                    track.audioMode = static_cast<uint8_t>(audioMode);
+                    track.channels = static_cast<uint16_t>(channels);
                 }
             }
             if (isValidTrack(track))
@@ -2313,6 +2343,8 @@ void CMmtTlvSplitter::LoadSidecarMap()
 
     uint32_t textLineCount = 0;
     while (std::getline(ifs, line)) {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
         if (++textLineCount > kMaxMmtsMapTextLines || line.size() > kMaxMmtsMapTextLine) {
             LogMsg(L"MMT/TLV Splitter: mmtsmap ignored, text sidecar is too large or has an oversized line: %s line=%u size=%zu\n",
                    mapPath.c_str(), textLineCount, line.size());
@@ -2328,8 +2360,11 @@ void CMmtTlvSplitter::LoadSidecarMap()
             if (it != values.end())
                 track.type = it->second;
             it = values.find("streamIndex");
-            if (it != values.end())
-                track.streamIndex = static_cast<int>(ParseInt64Value(it->second, -1));
+            if (it != values.end()) {
+                const long long streamIndex = ParseInt64Value(it->second, -1);
+                if (streamIndex < 0 || streamIndex > INT_MAX) return;
+                track.streamIndex = static_cast<int>(streamIndex);
+            }
             it = values.find("packetId");
             if (it != values.end()) {
                 const long long packetId = ParseInt64Value(it->second, 0);
@@ -2341,20 +2376,32 @@ void CMmtTlvSplitter::LoadSidecarMap()
                 track.packetId = static_cast<uint16_t>(packetId);
             }
             it = values.find("componentTag");
-            if (it != values.end())
-                track.componentTag = static_cast<int>(ParseInt64Value(it->second, -1));
+            if (it != values.end()) {
+                const long long componentTag = ParseInt64Value(it->second, -2);
+                if (componentTag < -1 || componentTag > 0xFFFF) return;
+                track.componentTag = static_cast<int>(componentTag);
+            }
             it = values.find("rate");
-            if (it != values.end())
-                track.samplingRate = static_cast<uint32_t>(ParseInt64Value(it->second, 0));
+            if (it != values.end()) {
+                const long long rate = ParseInt64Value(it->second, -1);
+                if (rate < 0 || rate > 768000) return;
+                track.samplingRate = static_cast<uint32_t>(rate);
+            }
             it = values.find("latm");
             if (it != values.end())
                 track.latm = ParseInt64Value(it->second, 0) != 0;
             it = values.find("audioMode");
-            if (it != values.end())
-                track.audioMode = static_cast<uint8_t>(ParseInt64Value(it->second, 0));
+            if (it != values.end()) {
+                const long long audioMode = ParseInt64Value(it->second, -1);
+                if (audioMode < 0 || audioMode > 0xFF) return;
+                track.audioMode = static_cast<uint8_t>(audioMode);
+            }
             it = values.find("channels");
-            if (it != values.end())
-                track.channels = static_cast<uint16_t>(ParseInt64Value(it->second, 0));
+            if (it != values.end()) {
+                const long long channels = ParseInt64Value(it->second, -1);
+                if (channels < 0 || channels > 64) return;
+                track.channels = static_cast<uint16_t>(channels);
+            }
 
             if ((track.type == "audio" || track.type == "subtitle") &&
                 track.streamIndex >= 0 && track.packetId != 0) {
@@ -2363,7 +2410,7 @@ void CMmtTlvSplitter::LoadSidecarMap()
                            mapPath.c_str(), track.type.c_str(), track.streamIndex, track.packetId, track.componentTag);
                     return;
                 }
-                m_sidecarMapTracks.push_back(track);
+                mapTracks.push_back(track);
             }
             continue;
         }
@@ -2401,7 +2448,7 @@ void CMmtTlvSplitter::LoadSidecarMap()
                 }
 
                 if (change.offset >= 0 && !change.tracks.empty())
-                    m_sidecarMapMptChanges.push_back(change);
+                    mapMptChanges.push_back(change);
             }
             continue;
         }
@@ -2414,15 +2461,15 @@ void CMmtTlvSplitter::LoadSidecarMap()
             if (timeIt != values.end() && offsetIt != values.end()) {
                 const long long timeMs = ParseInt64Value(timeIt->second, -1);
                 const long long offset = ParseInt64Value(offsetIt->second, -1);
-                SidecarMapPoint point;
-                point.time = static_cast<REFERENCE_TIME>(timeMs) * 10000LL;
-                point.offset = offset;
                 if (timeMs >= 0 && IsValidMmtsMapPtsMs(timeMs) &&
-                    IsValidMmtsMapOffset(point.offset, m_fileSize)) {
+                    IsValidMmtsMapOffset(offset, m_fileSize)) {
+                    SidecarMapPoint point;
+                    point.time = static_cast<REFERENCE_TIME>(timeMs) * 10000LL;
+                    point.offset = offset;
                     if (isRap)
-                        m_sidecarMapRapPoints.push_back(point);
+                        mapRapPoints.push_back(point);
                     else
-                        m_sidecarMapSeekPoints.push_back(point);
+                        mapSeekPoints.push_back(point);
                 }
             }
             continue;
@@ -2437,57 +2484,61 @@ void CMmtTlvSplitter::LoadSidecarMap()
         } else if (key == "duration_ms") {
             long long durationMs = ParseInt64Value(value, 0);
             if (durationMs > 0 && IsValidMmtsMapTimeMs(durationMs))
-                m_mapDuration = static_cast<REFERENCE_TIME>(durationMs) * 10000LL;
+                mapDuration = static_cast<REFERENCE_TIME>(durationMs) * 10000LL;
         } else if (key == "first_video_pts_ms") {
             long long firstMs = ParseInt64Value(value, -1);
             if (firstMs >= 0 && IsValidMmtsMapPtsMs(firstMs))
-                m_mapFirstVideoPts = static_cast<REFERENCE_TIME>(firstMs) * 10000LL;
+                mapFirstVideoPts = static_cast<REFERENCE_TIME>(firstMs) * 10000LL;
         }
     }
     }
 
-    if (sourceSize >= 0 && sourceSize != static_cast<long long>(m_fileSize)) {
-        LogMsg(L"MMT/TLV Splitter: mmtsmap ignored, size mismatch: map=%I64d file=%I64d\n",
+    if (sourceSize < 0 || sourceSize != static_cast<long long>(m_fileSize)) {
+        LogMsg(L"MMT/TLV Splitter: mmtsmap ignored, missing or mismatched size: map=%I64d file=%I64d\n",
                sourceSize, static_cast<long long>(m_fileSize));
-        m_sidecarMapTracks.clear();
-        m_sidecarMapMptChanges.clear();
-        m_sidecarMapRapPoints.clear();
-        m_sidecarMapSeekPoints.clear();
-        m_mapDuration = 0;
-        m_mapFirstVideoPts = -1;
         return;
     }
 
-    if (m_mapFirstVideoPts >= 0) {
-        for (auto& change : m_sidecarMapMptChanges) {
+    if (mapFirstVideoPts >= 0) {
+        for (auto& change : mapMptChanges) {
             if (change.time >= 0)
-                change.time -= m_mapFirstVideoPts;
+                change.time -= mapFirstVideoPts;
             else
                 change.time = 0;
         }
-        for (auto& point : m_sidecarMapRapPoints)
-            point.time -= m_mapFirstVideoPts;
-        for (auto& point : m_sidecarMapSeekPoints)
-            point.time -= m_mapFirstVideoPts;
-        m_sidecarMapRapPoints.erase(std::remove_if(m_sidecarMapRapPoints.begin(), m_sidecarMapRapPoints.end(),
-            [](const SidecarMapPoint& point) { return point.time < 0; }), m_sidecarMapRapPoints.end());
-        m_sidecarMapSeekPoints.erase(std::remove_if(m_sidecarMapSeekPoints.begin(), m_sidecarMapSeekPoints.end(),
-            [](const SidecarMapPoint& point) { return point.time < 0; }), m_sidecarMapSeekPoints.end());
+        for (auto& point : mapRapPoints)
+            point.time -= mapFirstVideoPts;
+        for (auto& point : mapSeekPoints)
+            point.time -= mapFirstVideoPts;
+        mapRapPoints.erase(std::remove_if(mapRapPoints.begin(), mapRapPoints.end(),
+            [](const SidecarMapPoint& point) { return point.time < 0; }), mapRapPoints.end());
+        mapSeekPoints.erase(std::remove_if(mapSeekPoints.begin(), mapSeekPoints.end(),
+            [](const SidecarMapPoint& point) { return point.time < 0; }), mapSeekPoints.end());
     }
 
     auto byTime = [](const SidecarMapPoint& a, const SidecarMapPoint& b) {
         return a.time < b.time;
     };
-    std::sort(m_sidecarMapRapPoints.begin(), m_sidecarMapRapPoints.end(), byTime);
-    std::sort(m_sidecarMapSeekPoints.begin(), m_sidecarMapSeekPoints.end(), byTime);
-    std::sort(m_sidecarMapMptChanges.begin(), m_sidecarMapMptChanges.end(),
+    std::sort(mapRapPoints.begin(), mapRapPoints.end(), byTime);
+    std::sort(mapSeekPoints.begin(), mapSeekPoints.end(), byTime);
+    std::sort(mapMptChanges.begin(), mapMptChanges.end(),
         [](const SidecarMapMptChange& a, const SidecarMapMptChange& b) {
             return a.time != b.time ? a.time < b.time : a.offset < b.offset;
         });
 
-    m_hasSidecarMap = !m_sidecarMapTracks.empty() || !m_sidecarMapMptChanges.empty() ||
-                      m_mapDuration > 0 ||
-                      !m_sidecarMapRapPoints.empty() || !m_sidecarMapSeekPoints.empty();
+    const bool hasMap = !mapTracks.empty() || !mapMptChanges.empty() ||
+                        mapDuration > 0 ||
+                        !mapRapPoints.empty() || !mapSeekPoints.empty();
+    if (!hasMap)
+        return;
+
+    m_mapDuration = mapDuration;
+    m_mapFirstVideoPts = mapFirstVideoPts;
+    m_sidecarMapTracks = std::move(mapTracks);
+    m_sidecarMapMptChanges = std::move(mapMptChanges);
+    m_sidecarMapRapPoints = std::move(mapRapPoints);
+    m_sidecarMapSeekPoints = std::move(mapSeekPoints);
+    m_hasSidecarMap = true;
     if (m_hasSidecarMap) {
         LogMsg(L"MMT/TLV Splitter: mmtsmap loaded: %s tracks=%zu mpt=%zu duration=%I64d ms rap=%zu seek=%zu firstVideoPts=%I64d ms\n",
                mapPath.c_str(), m_sidecarMapTracks.size(), m_sidecarMapMptChanges.size(), m_mapDuration / 10000,
@@ -2518,10 +2569,11 @@ void CMmtTlvSplitter::ApplySidecarMap()
 
 const CMmtTlvSplitter::SidecarMapMptChange* CMmtTlvSplitter::FindSidecarMapMptChange(REFERENCE_TIME sourceTarget) const
 {
-    if (m_sidecarMapMptChanges.empty())
+    if (!m_hasSidecarMap || m_sidecarMapMptChanges.empty())
         return nullptr;
 
     const SidecarMapMptChange* best = nullptr;
+    if (m_hasSidecarMap)
     for (const auto& change : m_sidecarMapMptChanges) {
         if (change.time > sourceTarget)
             break;
