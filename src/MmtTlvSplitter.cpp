@@ -3407,7 +3407,7 @@ struct CMmtTlvSplitter::LatmPcmDecoder {
 
     bool EnsureOpen(AVCodecID codecId, AVCodecContext*& targetCtx, const wchar_t* codecName)
     {
-        if (targetCtx)
+        if (targetCtx && packet && frame)
             return true;
 
         const AVCodec* codec = avcodec_find_decoder(codecId);
@@ -3417,25 +3417,36 @@ struct CMmtTlvSplitter::LatmPcmDecoder {
             return false;
         }
 
-        targetCtx = avcodec_alloc_context3(codec);
         if (!packet)
             packet = av_packet_alloc();
         if (!frame)
             frame = av_frame_alloc();
-        if (!targetCtx || !packet || !frame) {
-            LogMsg(L"MMT/TLV LATM PCM decoder: allocation failed for streamIndex=%d\n",
+        if (!packet || !frame) {
+            LogMsg(L"MMT/TLV LATM PCM decoder: packet/frame allocation failed for streamIndex=%d\n",
                    streamIndex);
             return false;
         }
 
-        targetCtx->pkt_timebase = AVRational{1, 10000000};
-        const int ret = avcodec_open2(targetCtx, codec, nullptr);
+        if (targetCtx)
+            return true;
+
+        AVCodecContext* ctx = avcodec_alloc_context3(codec);
+        if (!ctx) {
+            LogMsg(L"MMT/TLV LATM PCM decoder: context allocation failed for streamIndex=%d\n",
+                   streamIndex);
+            return false;
+        }
+
+        ctx->pkt_timebase = AVRational{1, 10000000};
+        const int ret = avcodec_open2(ctx, codec, nullptr);
         if (ret < 0) {
+            avcodec_free_context(&ctx);
             LogMsg(L"MMT/TLV LATM PCM decoder: avcodec_open2 failed codec=%s streamIndex=%d err=%s\n",
                    codecName, streamIndex, AvErrorString(ret).c_str());
             return false;
         }
 
+        targetCtx = ctx;
         LogMsg(L"MMT/TLV LATM PCM decoder: opened %s decoder for streamIndex=%d\n",
                codecName, streamIndex);
         return true;
@@ -3453,16 +3464,21 @@ struct CMmtTlvSplitter::LatmPcmDecoder {
         if (adtsCtx)
             avcodec_flush_buffers(adtsCtx);
         if (swr && !preserveLatmContext)
-            swr_close(swr);
+            swr_free(&swr);
         currentInputKind = InputKind::Unknown;
         LogDetail(L"MMT/TLV LATM PCM decoder: reset streamIndex=%d preserveLatm=%d\n",
                   streamIndex, preserveLatmContext ? 1 : 0);
     }
 
+    void SetInputIsLatm(bool latm)
+    {
+        hasExplicitInputKind = true;
+        explicitInputIsLatm = latm;
+    }
+
     bool Decode(bool, REFERENCE_TIME pts, bool first, bool last,
                 const uint8_t* data, size_t size, std::vector<PcmFrame>& outFrames)
     {
-        (void)first;
         (void)last;
         outFrames.clear();
         if (!data || size == 0)
@@ -3484,7 +3500,12 @@ struct CMmtTlvSplitter::LatmPcmDecoder {
                    size > 7 ? data[7] : 0);
         }
 
-        if (IsAdtsFrame(data, size)) {
+        const bool useAdts = hasExplicitInputKind
+            ? !explicitInputIsLatm
+            : (currentInputKind == InputKind::Adts
+                   ? !(first && !IsAdtsFrame(data, size))
+                   : (first && IsAdtsFrame(data, size)));
+        if (useAdts) {
             loasBuffer.clear();
             pendingPts = -1;
             if (currentInputKind != InputKind::Adts) {
@@ -3684,18 +3705,23 @@ private:
         if (!decodeCtx || !packetData || packetSize == 0)
             return true;
 
+        if (packetSize > static_cast<size_t>(INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE))
+            return false;
         av_packet_unref(packet);
-        packet->data = const_cast<uint8_t*>(packetData);
-        packet->size = static_cast<int>(packetSize);
+        int ret = av_new_packet(packet, static_cast<int>(packetSize));
+        if (ret < 0) {
+            LogMsg(L"MMT/TLV LATM PCM decoder: av_new_packet failed streamIndex=%d size=%zu err=%s\n",
+                   streamIndex, packetSize, AvErrorString(ret).c_str());
+            return false;
+        }
+        memcpy(packet->data, packetData, packetSize);
         packet->pts = packetPts;
         packet->dts = packetPts;
 
         if (packetPts >= 0)
             nextPts = packetPts;
 
-        int ret = avcodec_send_packet(decodeCtx, packet);
-        packet->data = nullptr;
-        packet->size = 0;
+        ret = avcodec_send_packet(decodeCtx, packet);
         av_packet_unref(packet);
         if (ret < 0) {
             LogMsg(L"MMT/TLV LATM PCM decoder: send failed streamIndex=%d size=%zu pts=%I64d ms firstBytes=%02X %02X %02X err=%s\n",
@@ -3745,7 +3771,7 @@ private:
             av_channel_layout_default(&inLayout, 2);
         }
 
-        const bool unchanged = swr &&
+        const bool unchanged = swr && swr_is_initialized(swr) &&
             inRate == in->sample_rate &&
             inFormat == static_cast<AVSampleFormat>(in->format) &&
             av_channel_layout_compare(&inLayout, &lastInLayout) == 0;
@@ -3852,6 +3878,8 @@ private:
     REFERENCE_TIME adtsPendingPts = -1;
     REFERENCE_TIME nextPts = -1;
     InputKind currentInputKind = InputKind::Unknown;
+    bool hasExplicitInputKind = false;
+    bool explicitInputIsLatm = true;
     unsigned droppedSyncBytes = 0;
     unsigned badHeaderCount = 0;
     unsigned badAdtsHeaderCount = 0;
@@ -4228,6 +4256,7 @@ void CMmtTlvSplitter::CreatePins()
                                 pin->ResetForSeek();
                             }
                             if (decoder) {
+                                decoder->SetInputIsLatm(info->latm);
                                 pin->SetPcmAudioInfo(48000, 2, 16);
                             } else {
                                 pin->SetAudioInfo(static_cast<int>(info->samplingRate), info->channels,
