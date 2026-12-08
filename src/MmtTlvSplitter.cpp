@@ -223,18 +223,39 @@ struct MmtsCaptionSettings {
 
 static void GetMmtsIniPath(WCHAR* iniPath, DWORD size)
 {
+    if (!iniPath || size == 0)
+        return;
+    iniPath[0] = L'\0';
     HMODULE hMod = nullptr;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                       GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       reinterpret_cast<LPCWSTR>(&GetMmtsIniPath), &hMod);
-    if (!GetModuleFileNameW(hMod, iniPath, size)) {
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(&GetMmtsIniPath), &hMod) || !hMod) {
+        return;
+    }
+    const DWORD len = GetModuleFileNameW(hMod, iniPath, size);
+    if (len == 0 || len >= size) {
         iniPath[0] = L'\0';
         return;
     }
 
+    WCHAR* slash = wcsrchr(iniPath, L'\\');
+    WCHAR* fslash = wcsrchr(iniPath, L'/');
+    if (fslash && (!slash || fslash > slash))
+        slash = fslash;
     WCHAR* dot = wcsrchr(iniPath, L'.');
-    if (dot)
-        wcscpy_s(dot, size - static_cast<DWORD>(dot - iniPath), L".ini");
+    if (dot && (!slash || dot > slash)) {
+        const DWORD remaining = size - static_cast<DWORD>(dot - iniPath);
+        if (remaining >= ARRAYSIZE(L".ini"))
+            wcscpy_s(dot, remaining, L".ini");
+        else
+            iniPath[0] = L'\0';
+    } else {
+        const DWORD remaining = size - len;
+        if (remaining >= ARRAYSIZE(L".ini"))
+            wcscpy_s(iniPath + len, remaining, L".ini");
+        else
+            iniPath[0] = L'\0';
+    }
 }
 
 static bool ReadIniValue(const WCHAR* iniPath, const WCHAR* section, const WCHAR* key,
@@ -371,18 +392,25 @@ static void ConfigureMmtsDebugLoggingFromIni()
 
 static MmtsCaptionSettings GetMmtsCaptionSettings()
 {
+    static std::mutex s_settingsMutex;
     static MmtsCaptionSettings cached;
-    static DWORD lastLoad = 0;
+    static ULONGLONG lastLoad = 0;
+    static bool debugLogInitialized = false;
     static WCHAR lastPath[MAX_PATH] = {};
 
     WCHAR iniPath[MAX_PATH] = {};
     GetMmtsIniPath(iniPath, MAX_PATH);
 
-    DWORD now = GetTickCount();
-    if (lastLoad != 0 && now - lastLoad <= 5000 && wcscmp(lastPath, iniPath) == 0)
+    std::lock_guard<std::mutex> lock(s_settingsMutex);
+    const ULONGLONG now = GetTickCount64();
+    const bool samePath = wcscmp(lastPath, iniPath) == 0;
+    if (lastLoad != 0 && now - lastLoad <= 5000 && samePath)
         return cached;
 
-    ConfigureMmtsDebugLoggingFromIni();
+    if (!debugLogInitialized || !samePath) {
+        ConfigureMmtsDebugLoggingFromIni();
+        debugLogInitialized = true;
+    }
 
     MmtsCaptionSettings s;
     WCHAR buf[MAX_PATH] = {};
