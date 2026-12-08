@@ -3258,13 +3258,19 @@ bool CMmtTlvSplitter::ParseHevcSpsSize(const std::vector<uint8_t>& sps,
             }
         }
 
-        const uint32_t cropW = subWidthC * (confWinLeft + confWinRight);
-        const uint32_t cropH = subHeightC * (confWinTop + confWinBottom);
+        const uint64_t cropW = static_cast<uint64_t>(subWidthC) *
+            (static_cast<uint64_t>(confWinLeft) + static_cast<uint64_t>(confWinRight));
+        const uint64_t cropH = static_cast<uint64_t>(subHeightC) *
+            (static_cast<uint64_t>(confWinTop) + static_cast<uint64_t>(confWinBottom));
         if (picWidth <= cropW || picHeight <= cropH)
             return false;
+        const uint64_t outW = static_cast<uint64_t>(picWidth) - cropW;
+        const uint64_t outH = static_cast<uint64_t>(picHeight) - cropH;
+        if (outW > static_cast<uint64_t>(INT_MAX) || outH > static_cast<uint64_t>(INT_MAX))
+            return false;
 
-        width = static_cast<int>(picWidth - cropW);
-        height = static_cast<int>(picHeight - cropH);
+        width = static_cast<int>(outW);
+        height = static_cast<int>(outH);
         return width > 0 && height > 0;
     } catch (const std::exception&) {
         return false;
@@ -3785,13 +3791,26 @@ void CMmtTlvSplitter::CreatePins()
     m_latmPcmDecoders.clear();
     m_limitAudioToSelected = false;
 
-    HRESULT hr = S_OK;
-    m_pins.push_back(new CMmtTlvOutputPin(true,  &hr, this, &m_pinLock, L"Video"));
+    HRESULT videoHr = S_OK;
+    auto* createdVideoPin = new CMmtTlvOutputPin(true, &videoHr, this, &m_pinLock, L"Video");
+    if (FAILED(videoHr)) {
+        LogMsg(L"MMT/TLV Splitter: CreatePins failed to create Video pin: hr=0x%08X\n", videoHr);
+        delete createdVideoPin;
+        return;
+    }
+    m_pins.push_back(createdVideoPin);
     auto audioStreams = m_handler.getAudioStreams();
     if (audioStreams.empty()) {
         if (!m_audioUnsupported) {
-            m_pins.push_back(new CMmtTlvOutputPin(false, &hr, this, &m_pinLock, L"Audio", -1));
-            LogMsg(L"MMT/TLV Splitter: CreatePins created fallback Audio pin\n");
+            HRESULT audioHr = S_OK;
+            auto* fallbackPin = new CMmtTlvOutputPin(false, &audioHr, this, &m_pinLock, L"Audio", -1);
+            if (SUCCEEDED(audioHr)) {
+                m_pins.push_back(fallbackPin);
+                LogMsg(L"MMT/TLV Splitter: CreatePins created fallback Audio pin\n");
+            } else {
+                LogMsg(L"MMT/TLV Splitter: CreatePins failed to create fallback Audio pin: hr=0x%08X\n", audioHr);
+                delete fallbackPin;
+            }
         } else {
             LogMsg(L"MMT/TLV Splitter: CreatePins skipped Audio pins because audio is unsupported\n");
         }
@@ -3817,8 +3836,14 @@ void CMmtTlvSplitter::CreatePins()
             const std::wstring sourceLabel = AudioTimelineLabel(audioStreams[i]);
             StringCchPrintfW(pinName, ARRAYSIZE(pinName), L"Audio %zu %s",
                              i + 1, sourceLabel.c_str());
-            auto* pin = new CMmtTlvOutputPin(false, &hr, this, &m_pinLock,
+            HRESULT pinHr = S_OK;
+            auto* pin = new CMmtTlvOutputPin(false, &pinHr, this, &m_pinLock,
                                              pinName, audioStreams[i].streamIndex);
+            if (FAILED(pinHr)) {
+                LogMsg(L"MMT/TLV Splitter: CreatePins failed to create Audio pin %s: hr=0x%08X\n", pinName, pinHr);
+                delete pin;
+                continue;
+            }
             if (decodeLatmToPcm) {
                 pin->SetPcmAudioInfo(48000, 2, 16);
                 m_latmPcmDecoders.push_back(
@@ -3965,8 +3990,14 @@ void CMmtTlvSplitter::CreatePins()
                                  subtitleStreams[i].componentTag);
             }
             StringCchCopyW(pinName, ARRAYSIZE(pinName), trackName);
-            auto* pin = new CMmtTlvOutputPin(MmtTlvPinKind::Subtitle, &hr, this, &m_pinLock,
+            HRESULT pinHr = S_OK;
+            auto* pin = new CMmtTlvOutputPin(MmtTlvPinKind::Subtitle, &pinHr, this, &m_pinLock,
                                              pinName, subtitleStreams[i].streamIndex);
+            if (FAILED(pinHr)) {
+                LogMsg(L"MMT/TLV Splitter: CreatePins failed to create Subtitle pin %s: hr=0x%08X\n", pinName, pinHr);
+                delete pin;
+                continue;
+            }
             pin->SetTrackName(trackName);
             pin->SetSubtitleComponentTag(subtitleStreams[i].componentTag);
             m_pins.push_back(pin);
@@ -4071,8 +4102,14 @@ void CMmtTlvSplitter::CreatePins()
                     m_hevcRefreshAccum.clear(); // too large to be an AU; wait for the next RAP
                 if (last) {
                     std::vector<uint8_t> extra;
-                    ExtractHevcParamSets(m_hevcRefreshAccum, extra);
+                    int spsW = 0, spsH = 0;
+                    ExtractHevcParamSets(m_hevcRefreshAccum, extra, &spsW, &spsH);
                     m_hevcRefreshAccum.clear();
+                    if (spsW > 0 && spsH > 0 && (spsW != m_videoWidth || spsH != m_videoHeight)) {
+                        m_videoWidth = spsW;
+                        m_videoHeight = spsH;
+                        videoPin->SetVideoInfo(m_videoWidth, m_videoHeight);
+                    }
                     if (!extra.empty()) {
                         m_hevcExtradata = extra;
                         m_refreshHevcExtradata = false;
@@ -4147,7 +4184,7 @@ void CMmtTlvSplitter::CreatePins()
                             }
                             if (decoder) {
                                 pin->SetPcmAudioInfo(48000, 2, 16);
-                            } else {
+                            } else if (info->samplingRate > 0 && info->channels > 0) {
                                 pin->SetAudioInfo(static_cast<int>(info->samplingRate), info->channels,
                                                   16, info->latm, info->extraData);
                             }
@@ -5105,13 +5142,19 @@ STDMETHODIMP CMmtTlvSplitter::Enable(long lIndex, DWORD dwFlags)
             ok = m_handler.selectVideoStreamByListIndex(static_cast<size_t>(lIndex));
             const auto streams = m_handler.getVideoStreams();
             if (ok && static_cast<size_t>(lIndex) < streams.size()) {
+                m_hevcExtradata.clear();
+                m_refreshHevcExtradata = true;
+                m_hevcRefreshAccum.clear();
                 const auto& selected = streams[static_cast<size_t>(lIndex)];
-                if (selected.width > 0 && selected.height > 0) {
-                    m_videoWidth = selected.width;
-                    m_videoHeight = selected.height;
-                    for (auto* pin : m_pins)
-                        if (pin->IsVideo()) pin->SetVideoInfo(selected.width, selected.height,
+                for (auto* pin : m_pins) {
+                    if (!pin->IsVideo()) continue;
+                    pin->SetHevcExtradata({});
+                    if (selected.width > 0 && selected.height > 0) {
+                        m_videoWidth = selected.width;
+                        m_videoHeight = selected.height;
+                        pin->SetVideoInfo(selected.width, selected.height,
                             selected.frameRateNumerator, selected.frameRateDenominator, selected.aspectX, selected.aspectY);
+                    }
                 }
             }
         } else {
