@@ -496,6 +496,9 @@ void CFilterDemuxerHandler::rememberLatmConfig(int streamIndex, const uint8_t* d
     const uint16_t syncWord = static_cast<uint16_t>((data[0] << 3) | ((data[1] & 0xE0) >> 5));
     if (syncWord != 0x2B7)
         return;
+    // ISO/IEC 14496-3 AudioMuxElement: MSB of byte 3 is useSameStreamMux (1 = no StreamMuxConfig).
+    if ((data[3] & 0x80) != 0)
+        return;
 
     std::lock_guard<std::mutex> lock(m_audioMutex);
     auto it = std::find_if(m_audioStreams.begin(), m_audioStreams.end(),
@@ -682,6 +685,7 @@ void CFilterDemuxerHandler::onPlt(const MmtTlv::Plt& plt)
         m_serviceId = static_cast<uint16_t>(((*first)[first->size() - 2] << 8) | first->back());
     }
     m_hasProgramId = false;
+    m_adtsConverters.clear();
     if (m_videoSelectionCallback) m_videoSelectionCallback(std::nullopt);
     // A confirmed service change invalidates resources waiting for the old one.
     if (m_subtitleControlCallback) m_subtitleControlCallback({});
@@ -1009,6 +1013,7 @@ void CFilterDemuxerHandler::onMpt(const MmtTlv::Mpt& mpt)
                 if (discovered[i].streamIndex != m_audioStreams[i].streamIndex ||
                     discovered[i].packetId != m_audioStreams[i].packetId ||
                     discovered[i].componentTag != m_audioStreams[i].componentTag ||
+                    discovered[i].samplingRate != m_audioStreams[i].samplingRate ||
                     discovered[i].channels != m_audioStreams[i].channels ||
                     discovered[i].latm != m_audioStreams[i].latm ||
                     discovered[i].extraData != m_audioStreams[i].extraData) {
@@ -1083,6 +1088,7 @@ void CFilterDemuxerHandler::resetAudioSelection()
     m_selectedPackage.reset();
     m_availablePackages.reset();
     m_packagePackets.clear();
+    m_adtsConverters.clear();
     m_hasServiceId = false;
     m_serviceId = 0;
     std::lock_guard<std::mutex> lock(m_audioMutex);
@@ -1272,6 +1278,8 @@ void CFilterDemuxerHandler::onVideoData(const MmtTlv::MmtStream& stream, const M
 
 void CFilterDemuxerHandler::onAudioData(const MmtTlv::MmtStream& stream, const MmtTlv::MfuData& mfu)
 {
+    if (!acceptsPacket(stream.getPacketId())) return;
+
     // Probe the arrival side before anything else touches the frame: one AAC
     // frame is 21.3ms at 48kHz, so a step past 32ms means the demuxer handed us
     // a hole. Compare with the delivery gap the pin logs to tell the two apart.
@@ -1303,8 +1311,6 @@ void CFilterDemuxerHandler::onAudioData(const MmtTlv::MmtStream& stream, const M
         }
         seen = drops.total;
     }
-
-    if (!acceptsPacket(stream.getPacketId())) return;
 
     if (!m_audioCallback || mfu.data.empty())
         return;
@@ -1341,7 +1347,7 @@ void CFilterDemuxerHandler::onAudioData(const MmtTlv::MmtStream& stream, const M
 
     // Convert LOAS/LATM → ADTS for ordinary AAC streams.
     std::vector<uint8_t> adts;
-    if (!m_adtsConverter.convert(mfu.data.data(), mfu.data.size(), adts) || adts.empty()) {
+    if (!m_adtsConverters[stream.getPacketId()].convert(mfu.data.data(), mfu.data.size(), adts) || adts.empty()) {
         static volatile LONG s_audioConvertFails = 0;
         LONG failNo = InterlockedIncrement(&s_audioConvertFails);
         if (failNo <= 20 || (failNo % 100) == 0) {
