@@ -738,17 +738,9 @@ void CFilterDemuxerHandler::onPlt(const MmtTlv::Plt& plt)
     }
     m_hasProgramId = false;
     m_programStartTimeSec = -1;
-    {
-        std::lock_guard<std::mutex> videoLock(m_videoMutex);
-        m_videoStreams.clear();
-        m_hasSelectedVideoStream = false;
-        m_selectedVideoPacketId = 0;
-        m_selectedVideoComponentTag = -1;
-    }
-    {
-        std::lock_guard<std::mutex> subLock(m_subtitleMutex);
-        m_subtitleStreams.clear();
-    }
+    // Keep the video/subtitle lists and the video selection: the next MPT
+    // compares against them to detect the asset change and announce the new
+    // dimensions through the selection callback.
     if (m_videoSelectionCallback) m_videoSelectionCallback(std::nullopt);
     // A confirmed service change invalidates resources waiting for the old one.
     if (m_subtitleControlCallback) m_subtitleControlCallback({});
