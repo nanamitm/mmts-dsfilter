@@ -70,6 +70,10 @@ public:
     REFERENCE_TIME GetSegmentTimeOffset() const;
     REFERENCE_TIME GetSegmentStart() const { return m_segmentStart; }
 
+    // Per-instance DRCS glyph cache. Public so the file-local subtitle
+    // rendering helpers in MmtTlvSplitter.cpp can name it; defined there.
+    struct SubtitleGlyphCache;
+
 private:
     struct LatmPcmDecoder;
 
@@ -188,7 +192,6 @@ private:
         std::vector<uint8_t> data;
     };
     std::vector<DeferredSubtitleSample> m_deferredSubtitleSamples;
-    struct SubtitleGlyphCache;
     std::unique_ptr<SubtitleGlyphCache> m_subtitleGlyphCache;
 
     struct SidecarMapTrack {
