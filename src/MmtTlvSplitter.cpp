@@ -198,10 +198,19 @@ struct TtmlTextCue {
     REFERENCE_TIME end = 0;
 };
 
-static std::mutex g_subtitleGlyphMutex;
-static std::map<std::pair<int, uint32_t>, arib::ttml::DrcsGlyph> g_subtitleGlyphs;
-static std::mutex g_subtitleGlyphLoadMutex;
-static std::vector<std::wstring> g_loadedSubtitleGlyphFiles;
+struct CMmtTlvSplitter::SubtitleGlyphCache {
+    std::mutex glyphMutex;
+    std::map<std::pair<int, uint32_t>, arib::ttml::DrcsGlyph> glyphs;
+    std::mutex loadMutex;
+    std::vector<std::wstring> loadedFiles;
+
+    void Clear() {
+        std::lock_guard<std::mutex> loadLock(loadMutex);
+        std::lock_guard<std::mutex> glyphLock(glyphMutex);
+        glyphs.clear();
+        loadedFiles.clear();
+    }
+};
 
 struct MmtsCaptionSettings {
     int captionAlpha = 0;       // ASS alpha: 0=opaque, 255=fully transparent
@@ -648,9 +657,10 @@ static void DumpSubtitleResourceIfEnabled(int streamIndex, LONG callbackNo, REFE
     }
 }
 
-static void RegisterSubtitleGlyphResource(int streamIndex, const uint8_t* data, size_t size)
+static void RegisterSubtitleGlyphResource(CMmtTlvSplitter::SubtitleGlyphCache* cache,
+                                          int streamIndex, const uint8_t* data, size_t size)
 {
-    if (!data || size == 0)
+    if (!cache || !data || size == 0)
         return;
 
     const std::string payload(reinterpret_cast<const char*>(data), size);
@@ -658,9 +668,9 @@ static void RegisterSubtitleGlyphResource(int streamIndex, const uint8_t* data, 
     const auto glyphs = arib::ttml::parse_svg_glyph_resource(payload, &xmlParsed);
 
     {
-        std::lock_guard<std::mutex> lock(g_subtitleGlyphMutex);
+        std::lock_guard<std::mutex> lock(cache->glyphMutex);
         for (const auto& [codepoint, glyph] : glyphs)
-            g_subtitleGlyphs[{streamIndex, codepoint}] = glyph;
+            cache->glyphs[{streamIndex, codepoint}] = glyph;
     }
 
     for (const auto& [codepoint, glyph] : glyphs) {
@@ -669,8 +679,6 @@ static void RegisterSubtitleGlyphResource(int streamIndex, const uint8_t* data, 
     }
 
     if (glyphs.empty()) {
-        // A resource that is not XML and one that is a font with nothing usable
-        // in it call for different digging, so keep them apart in the log.
         if (!xmlParsed) {
             LogDetail(L"MMT/TLV Subtitle glyph resource is not XML: streamIndex=%d bytes=%zu\n",
                       streamIndex, size);
@@ -680,15 +688,17 @@ static void RegisterSubtitleGlyphResource(int streamIndex, const uint8_t* data, 
     }
 }
 
-static void TryLoadDumpedSubtitleGlyphResources(int streamIndex)
+static void TryLoadDumpedSubtitleGlyphResources(CMmtTlvSplitter::SubtitleGlyphCache* cache, int streamIndex)
 {
+    if (!cache || streamIndex < 0)
+        return;
     const MmtsCaptionSettings settings = GetMmtsCaptionSettings();
     if (!settings.dumpSubtitleData)
         return;
 
-    std::lock_guard<std::mutex> loadLock(g_subtitleGlyphLoadMutex);
+    std::lock_guard<std::mutex> loadLock(cache->loadMutex);
     std::wstring dir = settings.dumpSubtitleDir.empty() ? DefaultSubtitleDumpDir() : settings.dumpSubtitleDir;
-    std::wstring pattern = dir + L"\\subtitle_resource_s*_*.svg";
+    std::wstring pattern = dir + L"\\subtitle_resource_s" + std::to_wstring(streamIndex) + L"_*.svg";
 
     WIN32_FIND_DATAW findData = {};
     HANDLE hFind = FindFirstFileW(pattern.c_str(), &findData);
@@ -700,15 +710,15 @@ static void TryLoadDumpedSubtitleGlyphResources(int streamIndex)
             continue;
 
         std::wstring path = dir + L"\\" + findData.cFileName;
-        if (std::find(g_loadedSubtitleGlyphFiles.begin(), g_loadedSubtitleGlyphFiles.end(), path) !=
-            g_loadedSubtitleGlyphFiles.end()) {
+        if (std::find(cache->loadedFiles.begin(), cache->loadedFiles.end(), path) !=
+            cache->loadedFiles.end()) {
             continue;
         }
 
         std::vector<uint8_t> data;
         if (ReadFileBytes(path, data)) {
-            RegisterSubtitleGlyphResource(streamIndex, data.data(), data.size());
-            g_loadedSubtitleGlyphFiles.push_back(path);
+            RegisterSubtitleGlyphResource(cache, streamIndex, data.data(), data.size());
+            cache->loadedFiles.push_back(path);
             LogDetail(L"MMT/TLV Subtitle glyph loaded from dump: streamIndex=%d file=\"%s\"\n",
                       streamIndex, path.c_str());
         }
@@ -861,9 +871,13 @@ static double B24LineOffsetYFromParagraph(const DsTtml::Paragraph& p)
     const DsTtml::Span* firstSpan = &(*p.spanTags.begin());
     if (!firstSpan->style.lineHeight.has_value() || !firstSpan->style.fontSize.has_value())
         return 0;
+    if (firstSpan->style.lineHeight->unit != "px" || firstSpan->style.lineHeight->value <= 0)
+        return 0;
 
     const double lineHeight = firstSpan->style.lineHeight->value;
     const double fontHeight = B24FontHeightFromSpan(firstSpan);
+    if (fontHeight <= 0)
+        return 0;
     return (lineHeight - fontHeight) / 2.0;
 }
 
@@ -1223,24 +1237,27 @@ static bool BuildAssGlyphDrawingPath(const arib::ttml::DrcsGlyph& glyph,
     return wrote && !out.empty();
 }
 
-static bool GetSubtitleGlyphResource(int streamIndex, uint32_t codepoint, arib::ttml::DrcsGlyph& glyph)
+static bool GetSubtitleGlyphResource(CMmtTlvSplitter::SubtitleGlyphCache* cache,
+                                     int streamIndex, uint32_t codepoint, arib::ttml::DrcsGlyph& glyph)
 {
-    {
-        std::lock_guard<std::mutex> lock(g_subtitleGlyphMutex);
-        auto it = g_subtitleGlyphs.find({streamIndex, codepoint});
-        if (it != g_subtitleGlyphs.end()) {
+    if (cache) {
+        {
+            std::lock_guard<std::mutex> lock(cache->glyphMutex);
+            auto it = cache->glyphs.find({streamIndex, codepoint});
+            if (it != cache->glyphs.end()) {
+                glyph = it->second;
+                return true;
+            }
+        }
+
+        TryLoadDumpedSubtitleGlyphResources(cache, streamIndex);
+
+        std::lock_guard<std::mutex> lock(cache->glyphMutex);
+        auto it = cache->glyphs.find({streamIndex, codepoint});
+        if (it != cache->glyphs.end()) {
             glyph = it->second;
             return true;
         }
-    }
-
-    TryLoadDumpedSubtitleGlyphResources(streamIndex);
-
-    std::lock_guard<std::mutex> lock(g_subtitleGlyphMutex);
-    auto it = g_subtitleGlyphs.find({streamIndex, codepoint});
-    if (it != g_subtitleGlyphs.end()) {
-        glyph = it->second;
-        return true;
     }
 
     if (codepoint >= 0xE000 && codepoint <= 0xF8FF) {
@@ -1390,6 +1407,8 @@ static void AppendAssCellBackgroundEvents(const DsTtml::Paragraph& p, double fon
         for (wchar_t ch : wide) {
             if (ch == L'\r')
                 continue;
+            if (ch >= 0xDC00 && ch <= 0xDFFF)
+                continue;
             if (ch == L'\n') {
                 flushRun();
                 x = baseX;
@@ -1404,8 +1423,9 @@ static void AppendAssCellBackgroundEvents(const DsTtml::Paragraph& p, double fon
                 continue;
             }
 
-            // Extend the active run if color matches; otherwise start a new one
-            if (inRun && spanR == runR && spanG == runG && spanB == runB && spanA == runA) {
+            // Extend the active run if color and cell height match; otherwise start a new one
+            if (inRun && spanR == runR && spanG == runG && spanB == runB && spanA == runA &&
+                std::abs(spanBackgroundHeight - runHeight) < 0.5) {
                 runWidth += cellAdvance;
             } else {
                 flushRun();
@@ -1426,7 +1446,8 @@ static bool AppendAssCellLayoutEvents(int streamIndex, const DsTtml::Paragraph& 
                                       const MmtsCaptionSettings& settings,
                                       std::vector<std::string>& events,
                                       bool showBackground,
-                                      bool* missingGlyph = nullptr)
+                                      bool* missingGlyph = nullptr,
+                                      CMmtTlvSplitter::SubtitleGlyphCache* glyphCache = nullptr)
 {
     double baseX = 960.0;
     double baseY = 980.0;
@@ -1491,7 +1512,7 @@ static bool AppendAssCellLayoutEvents(int streamIndex, const DsTtml::Paragraph& 
             arib::ttml::DrcsGlyph glyph;
             std::string glyphPath;
             const int spanFontSize = AssFontSizeFromSpan(&span, fontScale);
-            const bool hasGlyph = GetSubtitleGlyphResource(streamIndex, codepoint, glyph);
+            const bool hasGlyph = GetSubtitleGlyphResource(glyphCache, streamIndex, codepoint, glyph);
             if (hasGlyph && BuildAssGlyphDrawingPath(glyph, x, y, glyphWidth, spanFontSize, glyphPath)) {
                 std::ostringstream ass;
                 ass << events.size() << ",1,Default,,0,0,0,,{\\an7\\pos(0,0)"
@@ -1610,7 +1631,8 @@ static double AssFontScaleForParagraph(const DsTtml::Paragraph& p)
 }
 
 static TtmlTextCue ExtractTtmlPlainText(const DsTtml::Document& ttml, TtmlDebugStats& stats,
-                                        int streamIndex = -1)
+                                        int streamIndex = -1,
+                                        CMmtTlvSplitter::SubtitleGlyphCache* glyphCache = nullptr)
 {
     stats = {};
     TtmlTextCue cue;
@@ -1655,26 +1677,36 @@ static TtmlTextCue ExtractTtmlPlainText(const DsTtml::Document& ttml, TtmlDebugS
                     if (wroteLine) {
                         text << "\n";
                         AppendAssCellLayoutEvents(streamIndex, p, fontScale, 0, false, 0,
-                                                  settings, cue.assEvents, true, &cue.missingGlyph);
+                                                  settings, cue.assEvents, true, &cue.missingGlyph, glyphCache);
                     }
                 }
             } else {
                 std::vector<double> paragraphExtraY(paragraphs.size(), 0);
-                for (size_t i = 1; i < paragraphs.size(); ++i) {
-                    const double prevRawY = BaseAssYFromParagraph(*paragraphs[i - 1]);
-                    const double currentRawY = BaseAssYFromParagraph(*paragraphs[i]);
+                std::vector<size_t> order(paragraphs.size());
+                for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+                std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                    return BaseAssYFromParagraph(*paragraphs[a]) < BaseAssYFromParagraph(*paragraphs[b]);
+                });
+                for (size_t k = 1; k < order.size(); ++k) {
+                    const size_t prevIdx = order[k - 1];
+                    const size_t curIdx = order[k];
+                    const double prevRawY = BaseAssYFromParagraph(*paragraphs[prevIdx]);
+                    const double currentRawY = BaseAssYFromParagraph(*paragraphs[curIdx]);
                     // Paragraphs sharing the same Y origin are side-by-side on the
-                    // same row (different X positions); skip vertical gap adjustment.
-                    if (std::abs(currentRawY - prevRawY) < 1.0)
+                    // same row (different X positions): inherit any vertical shift
+                    // applied to the row instead of splitting the row apart.
+                    if (std::abs(currentRawY - prevRawY) < 1.0) {
+                        paragraphExtraY[curIdx] = paragraphExtraY[prevIdx];
                         continue;
-                    const double prevY = prevRawY + paragraphExtraY[i - 1];
-                    const double currentY = currentRawY + paragraphExtraY[i];
-                    const double minGap = AssLineGapForParagraphs(*paragraphs[i - 1], *paragraphs[i]);
+                    }
+                    const double prevY = prevRawY + paragraphExtraY[prevIdx];
+                    const double currentY = currentRawY + paragraphExtraY[curIdx];
+                    const double minGap = AssLineGapForParagraphs(*paragraphs[prevIdx], *paragraphs[curIdx]);
                     if (currentY - prevY < minGap) {
-                        paragraphExtraY[i] += minGap - (currentY - prevY);
+                        paragraphExtraY[curIdx] += minGap - (currentY - prevY);
                         LogDetail(L"MMT/TLV Subtitle normal line fit: pId=%S prev=%S extraY=%.1f gap=%.1f\r\n",
-                               paragraphs[i]->id.c_str(), paragraphs[i - 1]->id.c_str(),
-                               paragraphExtraY[i], minGap);
+                               paragraphs[curIdx]->id.c_str(), paragraphs[prevIdx]->id.c_str(),
+                               paragraphExtraY[curIdx], minGap);
                     }
                 }
 
@@ -1696,7 +1728,7 @@ static TtmlTextCue ExtractTtmlPlainText(const DsTtml::Document& ttml, TtmlDebugS
                     if (wroteLine) {
                         text << "\n";
                         AppendAssCellLayoutEvents(streamIndex, p, fontScale, extraYAss, false, 0,
-                                                  settings, cue.assEvents, true, &cue.missingGlyph);
+                                                  settings, cue.assEvents, true, &cue.missingGlyph, glyphCache);
                     }
                 }
             }
@@ -1732,7 +1764,8 @@ static TtmlTextCue ExtractTtmlPlainText(const DsTtml::Document& ttml, TtmlDebugS
                                               IsRubyLikeParagraph(p, divMaxFontSize, divDeclaresRubyRoles)
                                                   ? settings.showRubyBackground
                                                   : true,
-                                              &cue.missingGlyph);
+                                              &cue.missingGlyph,
+                                              glyphCache);
                 }
             }
         }
@@ -1895,7 +1928,8 @@ CUnknown* WINAPI CMmtTlvSplitter::CreateInstance(LPUNKNOWN pUnk, HRESULT* phr)
 // Constructor / Destructor
 // ---------------------------------------------------------------------------
 CMmtTlvSplitter::CMmtTlvSplitter(LPUNKNOWN pUnk, HRESULT* phr)
-    : CBaseFilter(kFilterName, pUnk, &m_pinLock, CLSID_MmtTlvSplitter)
+    : CBaseFilter(kFilterName, pUnk, &m_pinLock, CLSID_MmtTlvSplitter),
+      m_subtitleGlyphCache(std::make_unique<SubtitleGlyphCache>())
 {
     m_hStop = CreateEvent(nullptr, TRUE, FALSE, nullptr);
     if (!m_hStop && phr)
@@ -1996,6 +2030,7 @@ STDMETHODIMP CMmtTlvSplitter::Load(LPCOLESTR pszFileName, const AM_MEDIA_TYPE*)
     m_waitingForVideoRap.store(false, std::memory_order_release);
     ClearDeferredSubtitleDocuments();
     m_subtitleFileIndex.reset();
+    if (m_subtitleGlyphCache) m_subtitleGlyphCache->Clear();
     LogMsg(L"MMT/TLV Splitter: File open status = 1, size = %I64d bytes\n", m_fileSize);
 
     if (loadEdit)
@@ -4344,7 +4379,7 @@ void CMmtTlvSplitter::CreatePins()
             static volatile LONG s_subtitleResourceCallbacks = 0;
             LONG callbackNo = InterlockedIncrement(&s_subtitleResourceCallbacks);
             REFERENCE_TIME normPts = (pts >= 0 && m_firstPts >= 0) ? pts - m_firstPts : pts;
-            RegisterSubtitleGlyphResource(streamIndex, d, sz);
+            RegisterSubtitleGlyphResource(m_subtitleGlyphCache.get(), streamIndex, d, sz);
             ProcessDeferredSubtitleSamples();
             DumpSubtitleResourceIfEnabled(streamIndex, callbackNo, normPts,
                                           dataType, subsampleNumber, lastSubsampleNumber,
@@ -4431,7 +4466,7 @@ bool CMmtTlvSplitter::ProcessSubtitleDocument(
                                            DsSubtitle::Synchronized(record.control));
         if (!indexed) {
             TtmlDebugStats stats;
-            const auto preview = ExtractTtmlPlainText(document, stats, info.streamIndex);
+            const auto preview = ExtractTtmlPlainText(document, stats, info.streamIndex, m_subtitleGlyphCache.get());
             DumpSubtitleDataIfEnabled(info.streamIndex, callbackNo, SubtitleProgramTime(record.arrival),
                                       data, size, preview, stats);
         }
@@ -4455,7 +4490,7 @@ bool CMmtTlvSplitter::ProcessSubtitleDocument(
             if (indexed) start = (std::max)(start, ToSegmentTime(SubtitleTimingAnchor(), m_segmentStart));
             if (stop <= start || stop <= 0) continue;
             TtmlDebugStats stats;
-            TtmlTextCue cue = ExtractTtmlPlainText(slice.document, stats, info.streamIndex);
+            TtmlTextCue cue = ExtractTtmlPlainText(slice.document, stats, info.streamIndex, m_subtitleGlyphCache.get());
             missingGlyph |= cue.missingGlyph;
             if (!cue.text.empty()) deliveries.push_back({start, stop, std::move(cue)});
         }
@@ -4525,6 +4560,8 @@ void CMmtTlvSplitter::DeliverSubtitleCue(int streamIndex, int componentTag,
     const MmtsCaptionSettings settings = GetMmtsCaptionSettings();
     if (settings.delayMs != 0) {
         const REFERENCE_TIME offset = static_cast<REFERENCE_TIME>(settings.delayMs) * 10000LL;
+        if (stop + offset <= 0)
+            return;
         start = (std::max)(static_cast<REFERENCE_TIME>(0), start + offset);
         stop = (std::max)(start + 1, stop + offset);
     }
@@ -4567,8 +4604,11 @@ void CMmtTlvSplitter::DeliverSubtitleCue(int streamIndex, int componentTag,
     // which is what the broadcaster means: cues carry their own start and stop,
     // nothing clears the screen wholesale, and the TTML region keeps a
     // superimpose off the caption's lines.
-    const bool mergeThisCue = GetMmtsCaptionSettings().mergeSuperimpose &&
-        IsSuperimposeComponentTag(componentTag);
+    const bool hasCaptionPin = std::any_of(m_pins.begin(), m_pins.end(), [](CMmtTlvOutputPin* pin) {
+        return pin->IsSubtitle() && IsCaptionComponentTag(pin->SubtitleComponentTag());
+    });
+    const bool mergeThisCue = settings.mergeSuperimpose &&
+        hasCaptionPin && IsSuperimposeComponentTag(componentTag);
     for (auto* pin : m_pins) {
         if (!pin->IsSubtitle())
             continue;
