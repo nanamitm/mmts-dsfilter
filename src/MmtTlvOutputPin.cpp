@@ -165,10 +165,7 @@ STDMETHODIMP CMmtTlvOutputPin::Enable(long lIndex, DWORD dwFlags)
 
 void CMmtTlvOutputPin::ResetForSeek()
 {
-    m_accum.clear();
-    m_accumPts  = -1;
-    m_accumDts  = -1;
-    m_accumKey  = false;
+    ClearAccum();
     m_firstSample = true;
     m_logNextSample = true;
     m_droppedBeforeSegment = 0;
@@ -197,17 +194,20 @@ void CMmtTlvOutputPin::SetWaitForVideoRap(bool wait)
 void CMmtTlvOutputPin::SetVideoInfo(int width, int height, uint32_t numerator,
                                    uint32_t denominator, uint32_t aspectX, uint32_t aspectY)
 {
+    std::lock_guard<std::mutex> lock(m_formatMutex);
+    const int validWidth = width > 0 ? width : m_width;
+    const int validHeight = height > 0 ? height : m_height;
     const REFERENCE_TIME duration = numerator && denominator
         ? (10000000LL * denominator + numerator / 2) / numerator : 166667;
     if (!aspectX || !aspectY) {
-        if (width > 0 && height > 0) {
-            const int divisor = std::gcd(width, height);
-            aspectX = width / divisor; aspectY = height / divisor;
+        if (validWidth > 0 && validHeight > 0) {
+            const int divisor = std::gcd(validWidth, validHeight);
+            aspectX = validWidth / divisor; aspectY = validHeight / divisor;
         } else { aspectX = 16; aspectY = 9; }
     }
-    const bool changed = width != m_width || height != m_height || duration != m_videoFrameDuration ||
+    const bool changed = validWidth != m_width || validHeight != m_height || duration != m_videoFrameDuration ||
         aspectX != m_videoAspectX || aspectY != m_videoAspectY;
-    m_width = width; m_height = height; m_videoFrameDuration = duration;
+    m_width = validWidth; m_height = validHeight; m_videoFrameDuration = duration;
     m_videoAspectX = aspectX; m_videoAspectY = aspectY;
     // Notify an already connected decoder with the next complete sample.
     if (changed && IsConnected()) m_videoFormatChanged = true;
@@ -216,6 +216,7 @@ void CMmtTlvOutputPin::SetVideoInfo(int width, int height, uint32_t numerator,
 void CMmtTlvOutputPin::SetAudioInfo(int sampleRate, int channels, int bitdepth, bool latm,
                                    const std::vector<uint8_t>& extraData)
 {
+    std::lock_guard<std::mutex> lock(m_formatMutex);
     const bool changed = m_audioPcm || sampleRate != m_sampleRate || channels != m_channels ||
         bitdepth != m_bitdepth || latm != m_audioLatm || extraData != m_audioExtraData;
     m_sampleRate = sampleRate;
@@ -232,6 +233,7 @@ void CMmtTlvOutputPin::SetAudioInfo(int sampleRate, int channels, int bitdepth, 
 
 void CMmtTlvOutputPin::SetPcmAudioInfo(int sampleRate, int channels, int bitdepth)
 {
+    std::lock_guard<std::mutex> lock(m_formatMutex);
     const bool changed = !m_audioPcm || sampleRate != m_sampleRate || channels != m_channels ||
         bitdepth != m_bitdepth;
     m_sampleRate = sampleRate;
@@ -245,8 +247,10 @@ void CMmtTlvOutputPin::SetPcmAudioInfo(int sampleRate, int channels, int bitdept
 
 HRESULT CMmtTlvOutputPin::GetMediaType(int iPosition, CMediaType* pmt)
 {
+    CheckPointer(pmt, E_POINTER);
     if (iPosition < 0) return E_INVALIDARG;
     if (iPosition > 0) return VFW_S_NO_MORE_ITEMS;
+    std::lock_guard<std::mutex> formatLock(m_formatMutex);
 
     pmt->InitMediaType();
 
@@ -297,7 +301,7 @@ HRESULT CMmtTlvOutputPin::GetMediaType(int iPosition, CMediaType* pmt)
         wf->nChannels       = static_cast<WORD>(m_channels);
         wf->nSamplesPerSec  = static_cast<DWORD>(m_sampleRate);
         wf->wBitsPerSample  = static_cast<WORD>(m_bitdepth);
-        wf->nBlockAlign     = m_audioPcm ? static_cast<WORD>((m_channels * m_bitdepth) / 8) : 1;
+        wf->nBlockAlign     = m_audioPcm ? static_cast<WORD>((std::max)(1, (m_channels * m_bitdepth) / 8)) : 1;
         wf->nAvgBytesPerSec = m_audioPcm ? wf->nSamplesPerSec * wf->nBlockAlign : 0;
         wf->cbSize          = static_cast<WORD>(extraSize);
 
@@ -398,12 +402,18 @@ HRESULT CMmtTlvOutputPin::CompleteConnect(IPin* pReceivePin)
 
 HRESULT CMmtTlvOutputPin::DecideBufferSize(IMemAllocator* pAlloc, ALLOCATOR_PROPERTIES* pprop)
 {
-    ALLOCATOR_PROPERTIES actual;
+    if (!pAlloc || !pprop) return E_POINTER;
+    ALLOCATOR_PROPERTIES actual{};
     const bool isVideo = IsVideo();
     const bool isSubtitle = IsSubtitle();
+    bool audioPcm = false;
+    {
+        std::lock_guard<std::mutex> formatLock(m_formatMutex);
+        audioPcm = m_audioPcm;
+    }
     pprop->cbBuffer = isVideo
         ? kVideoBufferBytes
-        : (isSubtitle ? 256 * 1024 : (m_audioPcm ? 256 * 1024 : 64 * 1024));
+        : (isSubtitle ? 256 * 1024 : (audioPcm ? 256 * 1024 : 64 * 1024));
     pprop->cBuffers  = isVideo ? kVideoBuffers : 64;
     pprop->cbAlign   = 1;
     pprop->cbPrefix  = 0;
@@ -415,7 +425,9 @@ HRESULT CMmtTlvOutputPin::DecideBufferSize(IMemAllocator* pAlloc, ALLOCATOR_PROP
               pprop->cbBuffer,
               actual.cBuffers,
               actual.cbBuffer);
-    return hr;
+    if (FAILED(hr)) return hr;
+    if (actual.cbBuffer < pprop->cbBuffer || actual.cBuffers < 1) return E_FAIL;
+    return S_OK;
 }
 
 HRESULT CMmtTlvOutputPin::OnReceiveResult(void* context, HRESULT result)
@@ -436,10 +448,7 @@ HRESULT CMmtTlvOutputPin::OnReceiveResult(void* context, HRESULT result)
 
 HRESULT CMmtTlvOutputPin::Active()
 {
-    m_accum.clear();
-    m_accumPts = -1;
-    m_accumDts = -1;
-    m_accumKey = false;
+    ClearAccum();
     m_firstSample = true;
     m_logNextSample = false;
     m_waitForVideoRap = false;
@@ -548,12 +557,24 @@ HRESULT CMmtTlvOutputPin::DeliverSample(
     static std::atomic<LONGLONG> s_lastVideoPtsMs{-1};
     static std::atomic<LONGLONG> s_lastAudioPtsMs{-1};
 
+    constexpr size_t kMaxAccumBytes = 16 * 1024 * 1024;
     if (isFirstFragment) {
-        m_accum.clear();
+        ClearAccum();
+        m_accumActive = true;
         m_accumPts = pts;
         m_accumDts = dts;
         m_accumKey = keyframe;
         m_accumPreroll = preroll;
+    } else if (!m_accumActive) {
+        return S_OK;
+    }
+
+    if (size > kMaxAccumBytes || m_accum.size() > kMaxAccumBytes - size) {
+        LogPinMsg(L"MMT/TLV %s fragment accumulation exceeded cap (%zu + %zu bytes); dropping AU\n",
+                  IsVideo() ? L"Video" : (IsAudio() ? L"Audio" : L"Subtitle"),
+                  m_accum.size(), size);
+        ClearAccum();
+        return S_OK;
     }
 
     m_accum.insert(m_accum.end(), data, data + size);
@@ -562,7 +583,7 @@ HRESULT CMmtTlvOutputPin::DeliverSample(
         return S_OK;
 
     // --- complete AU: allocate and deliver ---
-    if (m_accum.empty()) return S_OK;
+    if (m_accum.empty()) { ClearAccum(); return S_OK; }
 
     // dantto4k may report only some RAP frames as keyframes; detect all HEVC
     // IRAP NAL units so seek recovery starts from a decodable access point.
@@ -597,10 +618,7 @@ HRESULT CMmtTlvOutputPin::DeliverSample(
             LogPinDetail(L"MMT/TLV Video dropping non-RAP while waiting for RAP #%ld: size=%zu, pts=%I64d ms, dts=%I64d ms\n",
                       dropped, m_accum.size(), m_accumPts / 10000, m_accumDts / 10000);
         }
-        m_accum.clear();
-        m_accumPts = -1;
-        m_accumDts = -1;
-        m_accumKey = false;
+        ClearAccum();
         return S_OK;
     }
 
@@ -617,10 +635,7 @@ HRESULT CMmtTlvOutputPin::DeliverSample(
             LogPinDetail(L"MMT/TLV Audio dropping while waiting for video RAP #%ld: size=%zu, pts=%I64d ms, dts=%I64d ms\n",
                       dropped, m_accum.size(), m_accumPts / 10000, m_accumDts / 10000);
         }
-        m_accum.clear();
-        m_accumPts = -1;
-        m_accumDts = -1;
-        m_accumKey = false;
+        ClearAccum();
         return S_OK;
     }
 
@@ -636,10 +651,7 @@ HRESULT CMmtTlvOutputPin::DeliverSample(
                           timeOffset / 10000,
                           m_accum.size());
             }
-            m_accum.clear();
-            m_accumPts = -1;
-            m_accumDts = -1;
-            m_accumKey = false;
+            ClearAccum();
             return S_OK;
         }
         m_accumPts = SubtractTimeOffset(m_accumPts, timeOffset);
@@ -652,64 +664,85 @@ HRESULT CMmtTlvOutputPin::DeliverSample(
     IMediaSample* pSample = nullptr;
     HRESULT hr = GetDeliveryBuffer(&pSample, nullptr, nullptr, 0);
     const ULONGLONG tBufferEnd = GetTickCount64();
-    if (FAILED(hr)) return hr;
+    if (FAILED(hr)) { ClearAccum(); return hr; }
 
     BYTE* pBuf = nullptr;
-    pSample->GetPointer(&pBuf);
+    hr = pSample->GetPointer(&pBuf);
     LONG bufLen = pSample->GetSize();
 
-    if (bufLen < static_cast<LONG>(m_accum.size())) {
-        LogPinMsg(L"MMT/TLV %s sample too large: size=%zu, buffer=%ld, dropping pts=%I64d ms\n",
+    if (FAILED(hr) || !pBuf || bufLen < 0 || m_accum.size() > static_cast<size_t>(bufLen)) {
+        LogPinMsg(L"MMT/TLV %s sample buffer error/too large: hr=0x%08X size=%zu, buffer=%ld, dropping pts=%I64d ms\n",
                   IsVideo() ? L"Video" : (IsAudio() ? L"Audio" : L"Subtitle"),
+                  hr,
                   m_accum.size(),
                   bufLen,
                   m_accumPts / 10000);
         pSample->Release();
-        m_accum.clear();
-        return S_OK;
+        ClearAccum();
+        return FAILED(hr) ? hr : S_OK;
     }
 
-    if (m_isVideo && m_videoFormatChanged) {
+    bool videoFmtChanged = false;
+    bool audioFmtChanged = false;
+    {
+        std::lock_guard<std::mutex> formatLock(m_formatMutex);
+        videoFmtChanged = m_isVideo && m_videoFormatChanged;
+        audioFmtChanged = IsAudio() && m_audioFormatChanged;
+    }
+    if (videoFmtChanged) {
         CMediaType updated;
         hr = GetMediaType(0, &updated);
-        // Ask before attaching. A forced type the decoder refuses comes back as
-        // a failed Receive, which the queue's result policy reports as
-        // EC_ERRORABORT. Keeping the announced type is recoverable instead:
-        // HEVC carries its parameter sets in band.
         const HRESULT accept = (SUCCEEDED(hr) && m_Connected)
             ? m_Connected->QueryAccept(&updated) : E_FAIL;
         if (accept == S_OK) {
             hr = pSample->SetMediaType(&updated);
-            if (SUCCEEDED(hr)) hr = CBaseOutputPin::SetMediaType(&updated);
-            if (FAILED(hr)) { pSample->Release(); return hr; }
+            if (SUCCEEDED(hr)) {
+                CAutoLock pinLock(m_pLock);
+                hr = CBaseOutputPin::SetMediaType(&updated);
+            }
+            if (FAILED(hr)) { pSample->Release(); ClearAccum(); return hr; }
         } else {
             LogPinMsg(L"MMT/TLV Video format change rejected: QueryAccept=0x%08X; keeping the current type\n",
                       accept);
         }
+        std::lock_guard<std::mutex> formatLock(m_formatMutex);
         m_videoFormatChanged = false;
     }
-    if (IsAudio() && m_audioFormatChanged) {
-        m_audioFormatChanged = false;
+    if (audioFmtChanged) {
+        {
+            std::lock_guard<std::mutex> formatLock(m_formatMutex);
+            m_audioFormatChanged = false;
+        }
         CMediaType updated;
         if (SUCCEEDED(GetMediaType(0, &updated))) {
-            // Ask before attaching, and keep the old type when the decoder says
-            // no: the ADTS headers carry the real configuration anyway, so a
-            // stale channel count is better than a silenced track. This is why
-            // the sample is not dropped the way the video path drops it.
             const HRESULT accept = m_Connected ? m_Connected->QueryAccept(&updated) : E_FAIL;
             if (accept == S_OK) {
-                pSample->SetMediaType(&updated);
-                CBaseOutputPin::SetMediaType(&updated);
-            } else if (*updated.Subtype() != *m_mt.Subtype()) {
-                // ADTS channel metadata can be stale while its headers remain
-                // usable. PCM/LATM/AAC container changes cannot use that fallback.
-                m_audioFormatChanged = true;
-                m_deliverySuppressed = true;
-                LogPinMsg(L"MMT/TLV Audio container change rejected: streamIndex=%d QueryAccept=0x%08X; suppressing incompatible samples\n",
-                          m_audioStreamIndex, accept);
-                pSample->Release();
-                return VFW_E_TYPE_NOT_ACCEPTED;
+                hr = pSample->SetMediaType(&updated);
+                if (SUCCEEDED(hr)) {
+                    CAutoLock pinLock(m_pLock);
+                    hr = CBaseOutputPin::SetMediaType(&updated);
+                }
+                if (FAILED(hr)) { pSample->Release(); ClearAccum(); return hr; }
+            } else {
+                GUID currentSubtype{};
+                {
+                    CAutoLock pinLock(m_pLock);
+                    currentSubtype = *m_mt.Subtype();
+                }
+                if (*updated.Subtype() != currentSubtype) {
+                    {
+                        std::lock_guard<std::mutex> formatLock(m_formatMutex);
+                        m_audioFormatChanged = true;
+                    }
+                    m_deliverySuppressed = true;
+                    LogPinMsg(L"MMT/TLV Audio container change rejected: streamIndex=%d QueryAccept=0x%08X; suppressing incompatible samples\n",
+                              m_audioStreamIndex, accept);
+                    pSample->Release();
+                    ClearAccum();
+                    return VFW_E_TYPE_NOT_ACCEPTED;
+                }
             }
+            std::lock_guard<std::mutex> formatLock(m_formatMutex);
             LogPinMsg(L"MMT/TLV Audio format change: streamIndex=%d, format=%s, channels=%d, rate=%d, extra=%zu, QueryAccept=0x%08X\n",
                       m_audioStreamIndex,
                       m_audioPcm ? L"PCM" : (m_audioLatm ? L"LATM" : L"ADTS"),
@@ -753,7 +786,7 @@ HRESULT CMmtTlvOutputPin::DeliverSample(
          m_accumPts - previousDeliveredPts > kDiscontinuityGap);
     const bool sampleDiscontinuity = wasFirstSample || timestampDiscontinuity;
     pSample->SetSyncPoint(m_isVideo
-        ? ((m_accumKey || wasFirstSample) ? TRUE : FALSE)
+        ? (m_accumKey ? TRUE : FALSE)
         : TRUE);
     pSample->SetPreroll(m_accumPreroll ? TRUE : FALSE);
     pSample->SetDiscontinuity(sampleDiscontinuity ? TRUE : FALSE);
@@ -889,10 +922,7 @@ HRESULT CMmtTlvOutputPin::DeliverSample(
         }
     }
 
-    m_accum.clear();
-    m_accumPts = -1;
-    m_accumDts = -1;
-    m_accumKey = false;
+    ClearAccum();
 
     return hr;
 }
@@ -920,12 +950,12 @@ HRESULT CMmtTlvOutputPin::DeliverTextSample(REFERENCE_TIME start, REFERENCE_TIME
         return hr;
 
     BYTE* pBuf = nullptr;
-    pSample->GetPointer(&pBuf);
+    hr = pSample->GetPointer(&pBuf);
     LONG bufLen = pSample->GetSize();
-    if (bufLen < static_cast<LONG>(size)) {
+    if (FAILED(hr) || !pBuf || bufLen < 0 || size > static_cast<size_t>(bufLen)) {
         pSample->Release();
-        LogPinMsg(L"MMT/TLV Subtitle sample too large: size=%zu, buffer=%ld\n", size, bufLen);
-        return S_OK;
+        LogPinMsg(L"MMT/TLV Subtitle sample buffer error/too large: hr=0x%08X size=%zu, buffer=%ld\n", hr, size, bufLen);
+        return FAILED(hr) ? hr : S_OK;
     }
 
     memcpy(pBuf, text, size);
@@ -933,7 +963,8 @@ HRESULT CMmtTlvOutputPin::DeliverTextSample(REFERENCE_TIME start, REFERENCE_TIME
     pSample->SetTime(&start, &stop);
     pSample->SetSyncPoint(TRUE);
     pSample->SetPreroll(FALSE);
-    pSample->SetDiscontinuity(sampleNo == 1 ? TRUE : FALSE);
+    pSample->SetDiscontinuity(m_firstSample ? TRUE : FALSE);
+    m_firstSample = false;
 
     if (m_pQueue) {
         hr = m_pQueue->Receive(pSample);
