@@ -2056,8 +2056,8 @@ void CMmtTlvSplitter::LoadSidecarEdit(const std::wstring& editPath)
 void CMmtTlvSplitter::LoadSidecarMap()
 {
     m_hasSidecarMap = false;
-    mapDuration = 0;
-    mapFirstVideoPts = -1;
+    m_mapDuration = 0;
+    m_mapFirstVideoPts = -1;
     m_sidecarMapTracks.clear();
     m_sidecarMapMptChanges.clear();
     m_sidecarMapRapPoints.clear();
