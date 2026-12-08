@@ -188,6 +188,8 @@ private:
         std::vector<uint8_t> data;
     };
     std::vector<DeferredSubtitleSample> m_deferredSubtitleSamples;
+    struct SubtitleGlyphCache;
+    std::unique_ptr<SubtitleGlyphCache> m_subtitleGlyphCache;
 
     struct SidecarMapTrack {
         std::string type;
