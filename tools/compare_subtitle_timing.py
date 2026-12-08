@@ -33,7 +33,7 @@ class Cue:
 
 
 def load_csv(path):
-    with open(path, newline="", encoding="utf-8") as f:
+    with open(path, newline="", encoding="utf-8-sig") as f:
         return [Cue(row) for row in csv.DictReader(f)]
 
 
@@ -41,7 +41,15 @@ def normalize_text(text):
     return " ".join(text.split())
 
 
-def align(cues_a, cues_b):
+def text_similarity(text_a, text_b):
+    if text_a == text_b:
+        return 1.0
+    if not text_a or not text_b:
+        return 0.0
+    return difflib.SequenceMatcher(None, text_a, text_b, autojunk=False).ratio()
+
+
+def align(cues_a, cues_b, min_similarity=0.6):
     """Returns (matched_pairs, only_a, only_b). matched_pairs preserves the
     chronological order of cues_a."""
     keys_a = [normalize_text(c.text) for c in cues_a]
@@ -56,17 +64,53 @@ def align(cues_a, cues_b):
             for i, j in zip(range(i1, i2), range(j1, j2)):
                 matched_pairs.append((cues_a[i], cues_b[j]))
         elif tag == "replace":
-            # Ambiguous block: best-effort pairwise alignment within the
-            # block, leftover entries on the longer side count as unmatched.
-            n = min(i2 - i1, j2 - j1)
-            for k in range(n):
-                matched_pairs.append((cues_a[i1 + k], cues_b[j1 + k]))
-            only_a.extend(cues_a[i1 + n:i2])
-            only_b.extend(cues_b[j1 + n:j2])
+            # Only pair entries within an ambiguous block when their normalized
+            # texts actually meet the similarity threshold; otherwise treat them
+            # as unmatched so distinct cues cannot silently pair up.
+            block_a = list(range(i1, i2))
+            block_b = list(range(j1, j2))
+            used_b = set()
+            for i in block_a:
+                best_j = None
+                best_score = min_similarity
+                for j in block_b:
+                    if j in used_b:
+                        continue
+                    score = text_similarity(keys_a[i], keys_b[j])
+                    if score >= best_score:
+                        best_score = score
+                        best_j = j
+                if best_j is not None:
+                    used_b.add(best_j)
+                    matched_pairs.append((cues_a[i], cues_b[best_j]))
+                else:
+                    only_a.append(cues_a[i])
+            for j in block_b:
+                if j not in used_b:
+                    only_b.append(cues_b[j])
         elif tag == "delete":
             only_a.extend(cues_a[i1:i2])
         elif tag == "insert":
             only_b.extend(cues_b[j1:j2])
+    return matched_pairs, only_a, only_b
+
+
+def align_cues(cues_a, cues_b, by_stream=False, min_similarity=0.6):
+    if not by_stream:
+        return align(cues_a, cues_b, min_similarity=min_similarity)
+
+    streams = sorted({c.stream_index for c in cues_a} | {c.stream_index for c in cues_b})
+    matched_pairs = []
+    only_a = []
+    only_b = []
+    for stream_index in streams:
+        sa = [c for c in cues_a if c.stream_index == stream_index]
+        sb = [c for c in cues_b if c.stream_index == stream_index]
+        m, oa, ob = align(sa, sb, min_similarity=min_similarity)
+        matched_pairs.extend(m)
+        only_a.extend(oa)
+        only_b.extend(ob)
+    matched_pairs.sort(key=lambda pair: (pair[0].start_ms, pair[0].index))
     return matched_pairs, only_a, only_b
 
 
@@ -77,6 +121,10 @@ def main():
     parser.add_argument("csv_b", help="arib-splitter/libaribcaption schedule CSV (Tool B)")
     parser.add_argument("--tolerance-ms", type=int, default=300,
                         help="Flag a matched cue if |residual start/end delta| exceeds this (default: 300ms)")
+    parser.add_argument("--min-similarity", type=float, default=0.6,
+                        help="Minimum normalized text similarity to pair cues inside a replace block (default: 0.6)")
+    parser.add_argument("--by-stream", action="store_true",
+                        help="Align cues separately per streamIndex")
     parser.add_argument("--report", help="Optional path to write a detailed per-cue CSV report")
     args = parser.parse_args()
 
@@ -86,7 +134,9 @@ def main():
         print(f"ERROR: empty input (A={len(cues_a)} cues, B={len(cues_b)} cues)", file=sys.stderr)
         return 1
 
-    matched_pairs, only_a, only_b = align(cues_a, cues_b)
+    matched_pairs, only_a, only_b = align_cues(
+        cues_a, cues_b, by_stream=args.by_stream, min_similarity=args.min_similarity
+    )
     if not matched_pairs:
         print("ERROR: no cues could be matched between A and B at all "
               "(check that both dumps are for the same source file)", file=sys.stderr)
@@ -117,7 +167,7 @@ def main():
     if only_a:
         print("--- Cues only in A (mmts-dsfilter showed something arib-splitter didn't) ---")
         for c in only_a[:20]:
-            print(f"  [A #{c.index}] start={c.start_ms}ms end={c.end_ms}ms text={c.text!r}")
+            print(f"  [A #{c.index} s{c.stream_index}] start={c.start_ms}ms end={c.end_ms}ms text={c.text!r}")
         if len(only_a) > 20:
             print(f"  ... and {len(only_a) - 20} more")
         print()
@@ -125,7 +175,7 @@ def main():
     if only_b:
         print("--- Cues only in B (arib-splitter showed something mmts-dsfilter didn't) ---")
         for c in only_b[:20]:
-            print(f"  [B #{c.index}] start={c.start_ms}ms end={c.end_ms}ms text={c.text!r}")
+            print(f"  [B #{c.index} s{c.stream_index}] start={c.start_ms}ms end={c.end_ms}ms text={c.text!r}")
         if len(only_b) > 20:
             print(f"  ... and {len(only_b) - 20} more")
         print()
@@ -133,8 +183,9 @@ def main():
     if anomalies:
         print("--- Timing anomalies (residual beyond tolerance) ---")
         for a, b, rs, re_ in anomalies[:50]:
-            print(f"  [A #{a.index} / B #{b.index}] residualStart={rs:+.0f}ms "
-                  f"residualEnd={re_:+.0f}ms text={a.text!r}")
+            print(f"  [A #{a.index} s{a.stream_index} / B #{b.index} s{b.stream_index}] "
+                  f"residualStart={rs:+.0f}ms residualEnd={re_:+.0f}ms "
+                  f"aText={a.text!r} bText={b.text!r}")
         if len(anomalies) > 50:
             print(f"  ... and {len(anomalies) - 50} more")
         print()
@@ -142,11 +193,13 @@ def main():
     if args.report:
         with open(args.report, "w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
-            writer.writerow(["aIndex", "bIndex", "aStartMs", "bStartMs", "residualStartMs",
-                            "aEndMs", "bEndMs", "residualEndMs", "flagged", "text"])
+            writer.writerow(["aIndex", "bIndex", "aStreamIndex", "bStreamIndex",
+                            "aStartMs", "bStartMs", "residualStartMs",
+                            "aEndMs", "bEndMs", "residualEndMs", "flagged", "aText", "bText"])
             for a, b, rs, re_, flagged in report_rows:
-                writer.writerow([a.index, b.index, a.start_ms, b.start_ms, f"{rs:.0f}",
-                                a.end_ms, b.end_ms, f"{re_:.0f}", int(flagged), a.text])
+                writer.writerow([a.index, b.index, a.stream_index, b.stream_index,
+                                a.start_ms, b.start_ms, f"{rs:.0f}",
+                                a.end_ms, b.end_ms, f"{re_:.0f}", int(flagged), a.text, b.text])
         print(f"Detailed report written to {args.report}")
 
     ok = not anomalies and not only_a and not only_b
