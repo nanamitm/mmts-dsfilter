@@ -17,6 +17,8 @@
 #include <windows.h>
 #include <strsafe.h>
 #include <algorithm>
+#include <climits>
+#include <numeric>
 #include <ctime>
 
 #define LogMsg MmtTlvLogInfo
@@ -107,11 +109,56 @@ static bool SameVideoIdentity(const CFilterDemuxerHandler::VideoStreamInfo& a,
     return true;
 }
 
+static long long ScaleToRefTime(int64_t value, int64_t num, int64_t den)
+{
+    if (value < 0 || num <= 0 || den <= 0)
+        return -1;
+    const uint64_t g1 = std::gcd(static_cast<uint64_t>(num), static_cast<uint64_t>(den));
+    uint64_t n = static_cast<uint64_t>(num) / g1;
+    uint64_t d = static_cast<uint64_t>(den) / g1;
+    const uint64_t v = static_cast<uint64_t>(value);
+    const uint64_t q = v / d;
+    const uint64_t r = v % d;
+    if (q > static_cast<uint64_t>(LLONG_MAX) / n)
+        return -1;
+    const uint64_t hi = q * n;
+    uint64_t lo = 0;
+    if (r == 0) {
+        lo = 0;
+    } else if (r <= UINT64_MAX / n) {
+        lo = (r * n) / d;
+    } else {
+        // Binary shift-and-add of (r * n) / d without 128-bit overflow.
+        uint64_t accQ = 0;
+        uint64_t accR = 0;
+        uint64_t curR = r;
+        uint64_t mult = n;
+        while (mult > 0) {
+            if (mult & 1ULL) {
+                accR += curR;
+                if (accR >= d) { accR -= d; ++accQ; }
+            }
+            mult >>= 1;
+            if (mult > 0) {
+                const uint64_t doubled = curR + curR;
+                if (doubled >= d) {
+                    curR = doubled - d;
+                    accQ += mult;
+                } else {
+                    curR = doubled;
+                }
+            }
+        }
+        lo = accQ;
+    }
+    if (hi > static_cast<uint64_t>(LLONG_MAX) - lo)
+        return -1;
+    return static_cast<long long>(hi + lo);
+}
+
 static long long Pcr27ToRefTime(int64_t pcr27)
 {
-    if (pcr27 < 0)
-        return -1;
-    return static_cast<long long>((static_cast<double>(pcr27) * 10000000.0) / 27000000.0);
+    return ScaleToRefTime(pcr27, 10000000LL, 27000000LL);
 }
 
 static uint16_t AudioDescriptorChannels(const MmtTlv::MhAudioComponentDescriptor& audio)
@@ -172,20 +219,24 @@ static auto FindAudioTrack(Tracks& tracks, const CFilterDemuxerHandler::AudioStr
 
 long long CFilterDemuxerHandler::toRefTime(int64_t pts, const MmtTlv::MmtStream& stream)
 {
-    if (pts == static_cast<int64_t>(MmtTlv::NOPTS_VALUE)) {
+    if (pts == static_cast<int64_t>(MmtTlv::NOPTS_VALUE) || pts < 0) {
         return -1;
     }
 
     const auto& tb = stream.getTimeBase();
-    if (tb.den <= 0) {
-        // fallback: assume 90kHz (100ns units = pts * 10000000.0 / 90000.0)
-        double val = (static_cast<double>(pts) * 10000000.0) / 90000.0;
-        return static_cast<long long>(val);
+    if (tb.den <= 0 || tb.num <= 0) {
+        // fallback: assume 90kHz
+        return ScaleToRefTime(pts, 10000000LL, 90000LL);
     }
 
-    // Use double math to prevent 64-bit integer overflow when pts is a very large NTP timestamp
-    double val = (static_cast<double>(pts) * 10000000.0 * tb.num) / tb.den;
-    return static_cast<long long>(val);
+    const uint64_t g = std::gcd(static_cast<uint64_t>(10000000LL), static_cast<uint64_t>(tb.den));
+    const uint64_t scaleNum = 10000000ULL / g;
+    const uint64_t scaleDen = static_cast<uint64_t>(tb.den) / g;
+    if (static_cast<uint64_t>(tb.num) > static_cast<uint64_t>(LLONG_MAX) / scaleNum) {
+        return -1;
+    }
+    return ScaleToRefTime(pts, static_cast<int64_t>(static_cast<uint64_t>(tb.num) * scaleNum),
+                          static_cast<int64_t>(scaleDen));
 }
 
 void CFilterDemuxerHandler::selectDefaultVideoStreamLocked()
@@ -219,8 +270,12 @@ void CFilterDemuxerHandler::selectDefaultVideoStreamLocked()
 
 void CFilterDemuxerHandler::ensureVideoSelectionLocked()
 {
-    if (m_videoStreams.empty())
+    if (m_videoStreams.empty()) {
+        m_hasSelectedVideoStream = false;
+        m_selectedVideoPacketId = 0;
+        m_selectedVideoComponentTag = -1;
         return;
+    }
 
     if (!m_hasSelectedVideoStream) {
         selectDefaultVideoStreamLocked();
@@ -686,6 +741,10 @@ void CFilterDemuxerHandler::onPlt(const MmtTlv::Plt& plt)
     }
     m_hasProgramId = false;
     m_adtsConverters.clear();
+    m_programStartTimeSec = -1;
+    // Keep the video/subtitle lists and the video selection: the next MPT
+    // compares against them to detect the asset change and announce the new
+    // dimensions through the selection callback.
     if (m_videoSelectionCallback) m_videoSelectionCallback(std::nullopt);
     // A confirmed service change invalidates resources waiting for the old one.
     if (m_subtitleControlCallback) m_subtitleControlCallback({});
@@ -1089,8 +1148,16 @@ void CFilterDemuxerHandler::resetAudioSelection()
     m_availablePackages.reset();
     m_packagePackets.clear();
     m_adtsConverters.clear();
+    m_rejectedPackets.clear();
     m_hasServiceId = false;
     m_serviceId = 0;
+    {
+        std::lock_guard<std::mutex> videoLock(m_videoMutex);
+        m_videoStreams.clear();
+        m_hasSelectedVideoStream = false;
+        m_selectedVideoPacketId = 0;
+        m_selectedVideoComponentTag = -1;
+    }
     std::lock_guard<std::mutex> lock(m_audioMutex);
     m_hasSelectedAudioStream = false;
     m_selectedAudioPacketId = 0;
