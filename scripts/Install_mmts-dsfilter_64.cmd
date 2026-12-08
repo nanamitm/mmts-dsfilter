@@ -17,7 +17,7 @@ echo Run this script as administrator.
 echo Install the Microsoft Visual C++ v14 Redistributable ^(x64^).
 echo See Runtime-Requirements.txt for the official download and requirements.
 echo For the detailed Windows error, run this command in an elevated prompt:
-echo "%regsvr%" "%~dp0mmts-dsfilter.ax"
+echo "%SystemRoot%\System32\regsvr32.exe" "%~dp0mmts-dsfilter.ax"
 :done
 pause >NUL
 exit /b %result%
