@@ -121,6 +121,7 @@ public:
         m_hasProgramId = false;
         m_audioArrivalPts.clear(); // a seek is not an arrival gap
         m_audioUpstreamDrops.clear();
+        m_adtsConverters.clear();
         // Keep the selected service across seek/reset; Load clears it separately.
     }
     void resetAudioSelection();
@@ -192,7 +193,7 @@ private:
     SubtitleResourceCallback m_subtitleResourceCallback;
     ProgramStartCallback m_programStartCallback;
     NtpCallback m_ntpCallback;
-    ADTSConverter  m_adtsConverter;
+    std::map<uint16_t, ADTSConverter> m_adtsConverters;
     long long m_basePts{-1};  // first valid PTS seen, in 100ns units
     long long m_programStartTimeSec{-1};
     uint32_t m_programId{0};
