@@ -1911,7 +1911,9 @@ STDMETHODIMP CMmtTlvSplitter::NonDelegatingQueryInterface(REFIID riid, void** pp
 STDMETHODIMP CMmtTlvSplitter::Load(LPCOLESTR pszFileName, const AM_MEDIA_TYPE*)
 {
     if (!pszFileName) return E_POINTER;
+    CAutoLock streamLock(&m_streamLock);
     CAutoLock lock(&m_pinLock);
+    ReapExitedThread();
     // Load replaces the demux state and deletes the old pins. Neither the
     // producer nor a connected downstream may still be using them.
     if (m_State != State_Stopped || m_hThread)
@@ -4483,7 +4485,9 @@ CBasePin* CMmtTlvSplitter::GetPin(int n)
 // ---------------------------------------------------------------------------
 STDMETHODIMP CMmtTlvSplitter::Run(REFERENCE_TIME tStart)
 {
+    CAutoLock streamLock(&m_streamLock);
     CAutoLock lock(&m_pinLock);
+    ReapExitedThread();
     HRESULT hr = CBaseFilter::Run(tStart);
     if (SUCCEEDED(hr))
         StartThread();
@@ -4492,7 +4496,9 @@ STDMETHODIMP CMmtTlvSplitter::Run(REFERENCE_TIME tStart)
 
 STDMETHODIMP CMmtTlvSplitter::Pause()
 {
+    CAutoLock streamLock(&m_streamLock);
     CAutoLock lock(&m_pinLock);
+    ReapExitedThread();
     HRESULT hr = CBaseFilter::Pause();
     if (SUCCEEDED(hr) && m_State == State_Paused && !m_hThread)
         StartThread();
@@ -4501,20 +4507,37 @@ STDMETHODIMP CMmtTlvSplitter::Pause()
 
 STDMETHODIMP CMmtTlvSplitter::Stop()
 {
-    CAutoLock lock(&m_pinLock);
-    for (auto* pin : m_pins)
+    // Never hold m_pinLock across DeliverBeginFlush/StopThread/DeliverEndFlush:
+    // downstream pins or the worker thread may acquire m_pinLock concurrently.
+    CAutoLock streamLock(&m_streamLock);
+    std::vector<CMmtTlvOutputPin*> pins;
+    {
+        CAutoLock lock(&m_pinLock);
+        pins = m_pins;
+    }
+    for (auto* pin : pins)
         if (pin->IsConnected()) pin->DeliverBeginFlush();
     StopThread();
-    for (auto* pin : m_pins)
+    for (auto* pin : pins)
         if (pin->IsConnected()) pin->DeliverEndFlush();
+    CAutoLock lock(&m_pinLock);
     return CBaseFilter::Stop();
 }
 
 // ---------------------------------------------------------------------------
 // Thread
 // ---------------------------------------------------------------------------
+void CMmtTlvSplitter::ReapExitedThread()
+{
+    if (m_hThread && WaitForSingleObject(m_hThread, 0) == WAIT_OBJECT_0) {
+        CloseHandle(m_hThread);
+        m_hThread = NULL;
+    }
+}
+
 void CMmtTlvSplitter::StartThread()
 {
+    ReapExitedThread();
     if (m_hThread) return;
     ResetEvent(m_hStop);
     m_active = true;
@@ -4697,8 +4720,18 @@ void CMmtTlvSplitter::DemuxLoop()
             bufferOffset += static_cast<long long>(consumed);
             m_demuxByteOffset.store(bufferOffset, std::memory_order_release);
         } else {
-            // Avoid infinite loop at EOF when remaining buffer is unparseable
+            // Avoid infinite loop at EOF or when a 2MB+ buffer cannot be parsed
             if (ifs.eof() || !ifs.good()) break;
+            if (buf.size() >= 2 * 1024 * 1024) {
+                size_t skip = 1;
+                while (skip < buf.size() && buf[skip] != 0x7F)
+                    ++skip;
+                LogMsg(L"MMT/TLV Splitter: DemuxLoop resync skipping %zu unparseable bytes at offset=%I64d\n",
+                       skip, bufferOffset);
+                buf.erase(buf.begin(), buf.begin() + skip);
+                bufferOffset += static_cast<long long>(skip);
+                m_demuxByteOffset.store(bufferOffset, std::memory_order_release);
+            }
         }
 
         // EDL: video decode time reached the current segment end. Complete
@@ -4851,7 +4884,8 @@ STDMETHODIMP CMmtTlvSplitter::SetPositions(
     LONGLONG* pCurrent, DWORD dwCurrentFlags,
     LONGLONG* pStop,    DWORD dwStopFlags)
 {
-    CAutoLock lock(&m_pinLock);
+    CAutoLock streamLock(&m_streamLock);
+    ReapExitedThread();
     REFERENCE_TIME curBefore = m_currentPts.load(std::memory_order_relaxed);
     LogMsg(L"MMT/TLV Splitter: SetPositions in current=%s %I64d ms flags=0x%08X(%s), stop=%s %I64d ms flags=0x%08X(%s), curBefore=%I64d ms, duration=%I64d ms, thread=%p\n",
            pCurrent ? L"yes" : L"no",
@@ -5086,7 +5120,8 @@ STDMETHODIMP CMmtTlvSplitter::Info(long lIndex, AM_MEDIA_TYPE** ppmt, DWORD* pdw
 
 STDMETHODIMP CMmtTlvSplitter::Enable(long lIndex, DWORD dwFlags)
 {
-    CAutoLock lock(&m_pinLock);
+    CAutoLock streamLock(&m_streamLock);
+    ReapExitedThread();
     if ((dwFlags & AMSTREAMSELECTENABLE_ENABLE) == 0)
         return S_OK;
 

@@ -74,6 +74,7 @@ private:
     struct LatmPcmDecoder;
 
     void CreatePins();
+    void ReapExitedThread();
     void StartThread();
     void StopThread();
     void SeekTo(REFERENCE_TIME pos, const std::function<void()>& changeStream = {});
@@ -121,6 +122,7 @@ private:
     REFERENCE_TIME SubtitleProgramTime(REFERENCE_TIME absoluteTime) const;
     REFERENCE_TIME SubtitleTimingAnchor() const;
 
+    CCritSec m_streamLock; // outer lock serializing Stop/Seek/Enable without holding m_pinLock across flush/join
     CCritSec m_pinLock;
     std::vector<CMmtTlvOutputPin*> m_pins;
     std::vector<std::unique_ptr<LatmPcmDecoder>> m_latmPcmDecoders;
