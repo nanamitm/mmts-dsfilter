@@ -15,7 +15,8 @@ static const REGPINTYPES kVideoTypes[] = {
 };
 static const REGPINTYPES kAudioTypes[] = {
     { &MEDIATYPE_Audio, &MEDIASUBTYPE_RAW_AAC1 },
-    { &MEDIATYPE_Audio, &MEDIASUBTYPE_MPEG_LOAS }
+    { &MEDIATYPE_Audio, &MEDIASUBTYPE_MPEG_LOAS },
+    { &MEDIATYPE_Audio, &MEDIASUBTYPE_PCM }
 };
 static const REGPINTYPES kSubtitleTypes[] = {
     { &MEDIATYPE_Subtitle, &MEDIASUBTYPE_ASS }
@@ -25,10 +26,10 @@ static const REGFILTERPINS kPins[] = {
     { nullptr, FALSE, TRUE, FALSE, FALSE, &CLSID_NULL, nullptr,
       ARRAYSIZE(kVideoTypes), kVideoTypes },
     // Audio output
-    { nullptr, FALSE, TRUE, FALSE, FALSE, &CLSID_NULL, nullptr,
+    { nullptr, FALSE, TRUE, TRUE, TRUE, &CLSID_NULL, nullptr,
       ARRAYSIZE(kAudioTypes), kAudioTypes },
     // Subtitle output
-    { nullptr, FALSE, TRUE, FALSE, FALSE, &CLSID_NULL, nullptr,
+    { nullptr, FALSE, TRUE, TRUE, TRUE, &CLSID_NULL, nullptr,
       ARRAYSIZE(kSubtitleTypes), kSubtitleTypes },
 };
 
@@ -124,11 +125,20 @@ static HRESULT UnregisterExtension(const WCHAR* extension)
 STDAPI DllRegisterServer()
 {
     HRESULT hr = AMovieDllRegisterServer2(TRUE);
+    if (FAILED(hr)) return hr;
+    size_t registeredCount = 0;
     for (const WCHAR* extension : kExtensions) {
-        if (FAILED(hr)) break;
         hr = RegisterExtension(extension);
+        if (FAILED(hr)) {
+            for (size_t i = 0; i < registeredCount; ++i) {
+                UnregisterExtension(kExtensions[i]);
+            }
+            AMovieDllRegisterServer2(FALSE);
+            return hr;
+        }
+        ++registeredCount;
     }
-    return hr;
+    return S_OK;
 }
 
 STDAPI DllUnregisterServer()
