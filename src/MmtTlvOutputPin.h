@@ -1,5 +1,6 @@
 #pragma once
 #include <streams.h>
+#include <mutex>
 #include <vector>
 #include <cstdint>
 #include <string>
@@ -65,6 +66,7 @@ public:
                       const std::vector<uint8_t>& extraData = {});
     void SetPcmAudioInfo(int sampleRate, int channels, int bitdepth = 16);
     void SetHevcExtradata(const std::vector<uint8_t>& extra) {
+        std::lock_guard<std::mutex> lock(m_formatMutex);
         if (m_hevcExtradata == extra) return;
         m_hevcExtradata = extra;
         if (IsConnected()) m_videoFormatChanged = true;
@@ -154,7 +156,19 @@ private:
     std::wstring m_trackName;
 
     // Fragment accumulation buffer
+    void ClearAccum() {
+        m_accum.clear();
+        m_accumPts = -1;
+        m_accumDts = -1;
+        m_accumKey = false;
+        m_accumPreroll = false;
+        m_accumActive = false;
+    }
+
+    mutable std::mutex m_formatMutex;
+
     std::vector<uint8_t> m_accum;
+    bool m_accumActive{false};
     REFERENCE_TIME m_accumPts{-1};
     REFERENCE_TIME m_accumDts{-1};
     bool m_accumKey{false};
