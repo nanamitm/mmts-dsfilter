@@ -5,6 +5,9 @@
 #include "TtmlModel.h"
 #include "MmtsEditParser.h"
 #include "ttml/drcs.h"
+#include "mpt.h"
+#include "mhAudioComponentDescriptor.h"
+#include "mhStreamIdentificationDescriptor.h"
 // The version this build comes from. The Visual Studio project writes the
 // header before building (tools/generate-version-header.ps1), the way
 // TVTest's TVTestVersionHashGen.bat does; other builds do without it.
@@ -17,6 +20,7 @@
 #include <fstream>
 #include <strmif.h>
 #include <cwchar>
+#include <cwctype>
 #include <sstream>
 #include <algorithm>
 #include <cctype>
@@ -2038,6 +2042,7 @@ STDMETHODIMP CMmtTlvSplitter::Load(LPCOLESTR pszFileName, const AM_MEDIA_TYPE*)
     LoadSidecarMap();
     PreScanFile();   // sets m_hevcExtradata, m_firstPts, m_duration
     ApplySidecarMap();
+    LoadSidecarMapAudioLanguages();
     ApplySidecarIndex();
     CreatePins();
     return S_OK;
@@ -2690,6 +2695,122 @@ std::wstring CMmtTlvSplitter::AudioTimelineLabel(const CFilterDemuxerHandler::Au
         label += labels[i];
     }
     return label;
+}
+
+std::wstring CMmtTlvSplitter::AudioLanguagePrefix(const CFilterDemuxerHandler::AudioStreamInfo& info) const
+{
+    std::wstring language = Utf8ToWide(m_handler.getAudioLanguage(info.packetId, info.componentTag));
+    language.erase(std::remove_if(language.begin(), language.end(),
+                                  [](wchar_t ch) { return iswcntrl(ch) != 0; }),
+                   language.end());
+    return language.empty() ? std::wstring() : language + L" ";
+}
+
+namespace {
+
+// Collects audio languages from whatever MPT a targeted read meets. It feeds
+// nothing else: the splitter's own demuxer and handler state stay untouched.
+class AudioLanguageScanHandler : public MmtTlv::DemuxerHandler {
+public:
+    explicit AudioLanguageScanHandler(CFilterDemuxerHandler& target) : m_target(target) {}
+
+    void onMpt(const MmtTlv::Mpt& mpt) override
+    {
+        for (const auto& asset : mpt.assets) {
+            if (asset.assetType != MmtTlv::AssetType::mp4a)
+                continue;
+            uint16_t packetId = 0;
+            bool hasPacket = false;
+            for (const auto& location : asset.locationInfos) {
+                if (location.locationType == 0) {
+                    packetId = location.packetId;
+                    hasPacket = true;
+                    break;
+                }
+            }
+            if (!hasPacket)
+                continue;
+            int componentTag = -1;
+            std::string text;
+            std::string code;
+            for (const auto& descriptor : asset.descriptors.list) {
+                if (descriptor->getDescriptorTag() == MmtTlv::MhStreamIdentificationDescriptor::kDescriptorTag) {
+                    componentTag = static_cast<const MmtTlv::MhStreamIdentificationDescriptor*>(
+                        descriptor.get())->componentTag;
+                } else if (descriptor->getDescriptorTag() == MmtTlv::MhAudioComponentDescriptor::kDescriptorTag) {
+                    const auto* audio = static_cast<const MmtTlv::MhAudioComponentDescriptor*>(descriptor.get());
+                    componentTag = audio->componentTag;
+                    text = audio->text;
+                    code.assign(audio->language1, strnlen(audio->language1, 3));
+                }
+            }
+            m_target.rememberAudioLanguage(packetId, componentTag, text, code);
+        }
+    }
+
+private:
+    CFilterDemuxerHandler& m_target;
+};
+
+} // namespace
+
+void CMmtTlvSplitter::LoadSidecarMapAudioLanguages()
+{
+    if (!m_hasSidecarMap || m_sidecarMapMptChanges.empty())
+        return;
+
+    // A recording's MPT repeats every fraction of a second, so a few MB past
+    // the change is plenty; the caps bound Load time on a damaged map.
+    constexpr size_t kMaxChangesRead = 16;
+    constexpr size_t kMaxBytesPerChange = 8 * 1024 * 1024;
+    constexpr size_t kChunk = 256 * 1024;
+
+    auto missingLanguage = [this](const SidecarMapMptChange& change) {
+        return std::any_of(change.tracks.begin(), change.tracks.end(), [this](const SidecarMapTrack& track) {
+            return track.type == "audio" &&
+                   m_handler.getAudioLanguage(track.packetId, track.componentTag).empty();
+        });
+    };
+
+    size_t changesRead = 0;
+    for (const auto& change : m_sidecarMapMptChanges) {
+        if (!missingLanguage(change))
+            continue;
+        if (changesRead >= kMaxChangesRead)
+            break;
+        ++changesRead;
+        if (change.offset < 0 || change.offset >= static_cast<long long>(m_fileSize))
+            continue;
+
+        std::ifstream ifs(m_filename, std::ios::binary);
+        ifs.seekg(change.offset);
+        if (!ifs)
+            continue;
+
+        AudioLanguageScanHandler handler(m_handler);
+        MmtTlv::MmtTlvDemuxer demuxer;
+        demuxer.setDemuxerHandler(handler);
+        std::vector<uint8_t> buf;
+        size_t totalRead = 0;
+        while (ifs && totalRead < kMaxBytesPerChange && missingLanguage(change)) {
+            const size_t oldSize = buf.size();
+            buf.resize(oldSize + kChunk);
+            ifs.read(reinterpret_cast<char*>(buf.data() + oldSize), kChunk);
+            const size_t got = static_cast<size_t>(ifs.gcount());
+            buf.resize(oldSize + got);
+            if (got == 0)
+                break;
+            totalRead += got;
+            MmtTlv::Common::ReadStream stream(buf);
+            while (!stream.isEof()) {
+                if (demuxer.demux(stream) == MmtTlv::DemuxStatus::NotEnoughBuffer)
+                    break;
+            }
+            buf.erase(buf.begin(), buf.begin() + (buf.size() - stream.leftBytes()));
+        }
+        LogMsg(L"MMT/TLV Splitter: mmtsmap audio language read at offset=%I64d bytes=%zu resolved=%d\n",
+               change.offset, totalRead, missingLanguage(change) ? 0 : 1);
+    }
 }
 
 void CMmtTlvSplitter::ApplySidecarMapTracks(REFERENCE_TIME sourceTarget)
@@ -3979,8 +4100,9 @@ void CMmtTlvSplitter::CreatePins()
 
             WCHAR pinName[128];
             const std::wstring sourceLabel = AudioTimelineLabel(audioStreams[i]);
-            StringCchPrintfW(pinName, ARRAYSIZE(pinName), L"Audio %zu %s",
-                             i + 1, sourceLabel.c_str());
+            const std::wstring languagePrefix = AudioLanguagePrefix(audioStreams[i]);
+            StringCchPrintfW(pinName, ARRAYSIZE(pinName), L"Audio %zu %s%s",
+                             i + 1, languagePrefix.c_str(), sourceLabel.c_str());
             HRESULT pinHr = S_OK;
             auto* pin = new CMmtTlvOutputPin(false, &pinHr, this, &m_pinLock,
                                              pinName, audioStreams[i].streamIndex);
@@ -5282,10 +5404,11 @@ STDMETHODIMP CMmtTlvSplitter::Info(long lIndex, AM_MEDIA_TYPE** ppmt, DWORD* pdw
     if (ppszName) {
         const bool pcmOutput = ShouldDecodeLatmToPcm(info.latm, info.channels);
         const std::wstring sourceLabel = AudioTimelineLabel(info);
+        const std::wstring languagePrefix = AudioLanguagePrefix(info);
         WCHAR buf[256];
         StringCchPrintfW(buf, ARRAYSIZE(buf),
-                         L"Audio %ld %s%s (stream %d, component %d)",
-                         lIndex + 1, sourceLabel.c_str(),
+                         L"Audio %ld %s%s%s (stream %d, component %d)",
+                         lIndex + 1, languagePrefix.c_str(), sourceLabel.c_str(),
                          pcmOutput ? L" -> PCM 2.0" : L"",
                          info.streamIndex, info.componentTag);
         const size_t chars = wcslen(buf) + 1;

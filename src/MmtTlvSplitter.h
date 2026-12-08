@@ -88,6 +88,9 @@ private:
     void ApplySidecarIndex();
     REFERENCE_TIME PlaybackStopPosition() const;
     void ApplySidecarMap();
+    // Reads the MPT at each sidecar map change that introduces an audio track
+    // whose language is still unknown, so pins named at Load carry it.
+    void LoadSidecarMapAudioLanguages();
     void ApplySidecarMapTracks(REFERENCE_TIME sourceTarget);
     bool FindSidecarMapSeekOffset(REFERENCE_TIME sourceTarget, long long& byteOffset) const;
 
@@ -217,6 +220,8 @@ private:
     };
     const SidecarMapMptChange* FindSidecarMapMptChange(REFERENCE_TIME sourceTarget) const;
     std::wstring AudioTimelineLabel(const CFilterDemuxerHandler::AudioStreamInfo& info) const;
+    // "<language> " for an audio pin or stream name, or empty when unknown.
+    std::wstring AudioLanguagePrefix(const CFilterDemuxerHandler::AudioStreamInfo& info) const;
     std::vector<SidecarMapTrack> m_sidecarMapTracks;
     std::vector<SidecarMapMptChange> m_sidecarMapMptChanges;
     std::vector<SidecarMapPoint> m_sidecarMapRapPoints;
